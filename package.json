@@ -1,0 +1,27 @@
+{
+  "name": "my-crawler-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "一个使用 DeepSeek Chat API 的极简 TypeScript 终端对话 Agent。",
+  "scripts": {
+    "start": "tsx index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "dotenv": "^18.0.10",
+    "duck-duck-scrape": "^2.2.7",
+    "prompts": "^2.4.2",
+    "searchxng-lib": "^2.0.9"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/prompts": "^2.4.9",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}
