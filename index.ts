@@ -51,29 +51,65 @@ const agent = new MinimalAgent();
 // 核心：将工具作为“插件”注册到 Agent 中
 // ==========================================
 agent.registerTool('web_search', async (query: string) => {
-    // 默认使用 bing，如果你想用回花钱的 deepseek，可以在终端输入 export SEARCH_BACKEND=deepseek
-    const backend = process.env.SEARCH_BACKEND || 'bing'; 
+    const backend = process.env.SEARCH_BACKEND || 'deepseek'; 
+    console.log(`\n\x1b[32m✓ web-search\x1b[0m {"query": "${query}"}`);
     
-    if (backend === 'bing') {
-        console.log(`\n[Agent 迭代] 正在使用免费 Bing 搜索: ${query}...`);
-        const searchResult = await bingSearch(query);
+    // 拿到搜索数据
+    const searchResult = backend === 'bing' ? await bingSearch(query) : await webSearch(query, history);
+    
+    // 【核心改动1】限制最多展示 10 条搜索结果
+    const keywords = query.split(/\s+|的/).filter(k => k.length > 1);
+
+    // 2. 根据关键词进行过滤
+    const filteredSources = searchResult.sources.filter(source => {
+      const textToCheck = (source.title + " " + (source.snippet || "")).toLowerCase();
+      // 只要结果里包含任何一个关键词，就保留
+      return keywords.some(kw => textToCheck.includes(kw.toLowerCase()));
+    });
+
+    // 3. 如果过滤后一条都不剩，就退回原始结果；否则用过滤后的
+    let sources = filteredSources.length > 0 ? filteredSources : searchResult.sources;
+    // 【关键操作】：截断前 10 条，并直接重新赋值给 sources 变量！
+    sources = sources.slice(0, 10); 
+
+    console.log(`\x1b[32m✓ web-search\x1b[0m 检索到 ${sources.length} 条结果`);
+    console.log(`\x1b[32m✓ web-search\x1b[0m 检索到 ${sources.length} 条结果 (已截断至前10条)`);
+
+    if (sources.length === 0) return { answer: "未找到相关结果", sources: [], failedSearches: [] };
+
+    let finalContent = "";
+    let fetchedUrls: string[] = [];
+
+    // 【核心改动2】多轮工具调用：尝试抓取前两条，直到有一条成功提取出正文
+    for (let i = 0; i < Math.min(2, sources.length); i++) {
+        const targetUrl = sources[i].url;
+        console.log(`\x1b[32m✓ web-fetch\x1b[0m {"url": "${targetUrl}"} (尝试第 ${i+1} 条)`);
         
-        if (searchResult.sources.length === 0) {
-            return searchResult;
-        }
-        
-        const targetUrl = searchResult.sources[0].url;
-        console.log(`[Agent 迭代] 抓取排名第一的网页正文: ${targetUrl}...`);
         const pageContent = await webFetch(targetUrl);
+        console.log(`\x1b[32m✓ web-fetch\x1b[0m 抓取完成，提取字符: ${pageContent.length}`);
         
-        return {
-            answer: `【深度爬取结果】\n我抓取了排名第一的网页 (${targetUrl})，提取到的正文如下：\n\n${pageContent.substring(0, 800)}...`,
-            sources: searchResult.sources,
-            failedSearches: []
-        };
-    } else {
-        return await webSearch(query, history);
+        if (!pageContent.startsWith("抓取失败") && pageContent.length > 50) {
+            finalContent = pageContent;
+            fetchedUrls.push(targetUrl);
+            break; // 抓到一个成功的就停止，进入总结
+        } else {
+            console.log(`  \x1b[33m[Agent] 网页内容无效或拦截，自动尝试下一条...\x1b[0m`);
+        }
     }
+
+    // 生成结论
+    let finalAnswer = "";
+    if (finalContent) {
+        finalAnswer = `【Agent 结论】\n经过多轮抓取，成功提取到网页正文，内容如下：\n\n${finalContent.substring(0, 800)}...`;
+    } else {
+        finalAnswer = `【Agent 结论】\n尝试抓取多个网页均被拦截。基于搜索引述，结论如下：\n\n${searchResult.answer}`;
+    }
+
+    return {
+        answer: finalAnswer,
+        sources: sources, // 返回截断后的 10 条数据
+        failedSearches: []
+    };
 });
 
 agent.registerTool('web_fetch', async (url: string) => {
@@ -185,7 +221,7 @@ function printSearchResults(result: WebSearchResult): void {
   result.sources.forEach((source, index) => {
     const metadata = [
       source.siteName,
-      source.publishedAt === null ? null : source.publishedAt.slice(0, 10),
+      source.publishedAt ? source.publishedAt.slice(0, 10) : null,
     ].filter((value): value is string => value !== null);
 
     console.log(`\n${dim(`${index + 1}.`)} ${bold(source.title)}`);

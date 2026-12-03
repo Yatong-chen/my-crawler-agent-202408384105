@@ -733,7 +733,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export async function bingSearch(query: string): Promise<WebSearchResult> {
     try {
-        const res = await fetch(`https://www.bing.com/search?q=${encodeURIComponent(query)}`, {
+        const res = await fetch(`https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=zh-CN`, {
             headers: { 
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
             }
