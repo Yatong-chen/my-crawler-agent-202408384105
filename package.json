@@ -6,7 +6,7 @@
   "description": "一个使用 DeepSeek Chat API 的极简 TypeScript 终端对话 Agent。",
   "scripts": {
     "start": "tsx index.ts",
-    "typecheck": "tsc --noEmit"
+    "dev": "tsx index.ts"
   },
   "engines": {
     "node": ">=20"

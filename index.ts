@@ -8,6 +8,7 @@ import prompts from "prompts";
 import {
   webSearch,
   bingSearch,
+  summarizeContent,
   type ChatMessage,
   type WebSearchResult,
 } from "./tools/web-search.ts";

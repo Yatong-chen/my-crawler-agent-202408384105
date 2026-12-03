@@ -767,3 +767,32 @@ export async function bingSearch(query: string): Promise<WebSearchResult> {
         } as any;
     }
 }
+
+export async function summarizeContent(query: string, content: string, apiKey: string): Promise<string> {
+    console.log(`  [Agent] 正在进行大模型总结...`);
+    try {
+        const res = await fetch("https://api.deepseek.com/chat/completions", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Authorization": `Bearer ${apiKey}`
+            },
+            body: JSON.stringify({
+                model: "deepseek-chat",
+                messages: [
+                    { role: "system", content: `你是一个专业的网页调研助手。请根据提供的网页内容，简洁明了地回答用户的问题。
+                    要求：
+                    1. 必须使用 Markdown 格式排版。
+                    2. 开头直接给出一个总体结论。
+                    3. 如果涉及具体信息，请提取关键点并分条列出，可以使用加粗小标题，例如：### 📌 核心信息、### 📝 详细进展。
+                    4. 严禁废话，不要重复网页原文，要像新闻简报一样专业。` },
+                    { role: "user", content: `问题：${query}\n\n网页内容：${content}` }
+                ]
+            })
+        });
+        const data: any = await res.json();
+        return data.choices[0].message.content;
+    } catch (e: any) {
+        return `总结失败: ${e.message}`;
+    }
+}
