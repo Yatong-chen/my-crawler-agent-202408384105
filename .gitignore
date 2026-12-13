@@ -1,5 +1,21 @@
 node_modules/
+dist/
 *.log
+
+# 密钥
 .env
 .env.*
 !.env.example
+
+# 运行产物
+answer.txt
+/tmp/
+.trace/
+
+# 评测工具（体积大，不入库；本地按课程提供的方式下载）
+harness-bench
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/

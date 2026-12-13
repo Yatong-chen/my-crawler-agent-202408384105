@@ -1,412 +1,643 @@
 /**
- * DeepSeek Chat API 工具。
+ * web_search：多搜索引擎并行检索 + RRF 融合。
+ *
+ * 设计要点（对应课程「多 search backend 融合」的要求）：
+ *   1. 每个后端只负责「把关键词变成若干条 {标题, 链接, 摘要}」，互不依赖；
+ *   2. 所有后端 × 所有查询变体并行执行，单个后端失败不影响整体；
+ *   3. 结果用 Reciprocal Rank Fusion 融合：score = Σ weight / (k + rank)，
+ *      同一页面被多个后端命中会累加得分，因此“共识结果”排前面；
+ *   4. 按 URL / 标题做两级去重，再用查询关键词过滤掉跑题的广告页。
+ *
+ * 默认后端：bing（RSS 优先，失败退回 HTML）+ so360。
+ * 通过 SEARCH_BACKENDS 可追加 duckduckgo、searxng。
  */
 
-import { fileURLToPath } from "node:url";
-import { config } from "dotenv";
-import * as cheerio from 'cheerio';
+import * as cheerio from "cheerio";
+import { dim, log } from "../core/log.ts";
+import type { Citation, SearchHit, ToolDefinition } from "../core/types.ts";
+import { browserHeaders, dateFrom, hostOf, normalizeUrl, requestText } from "./http.ts";
 
-// 以模块位置为准加载项目根目录的 .env
-config({
-  path: fileURLToPath(new URL("../.env", import.meta.url)),
-  quiet: true,
-});
+const SEARCH_TIMEOUT_MS = 9_000;
+const RRF_K = 10;
+const SNIPPET_LIMIT = 200;
 
-// ==========================================
-// 【核心改动】：动态读取 Runner 传入的地址和 Key
-// ==========================================
-const DYNAMIC_BASE_URL = process.env.HB_BASE_URL || "https://api.deepseek.com";
-const DYNAMIC_API_KEY = process.env.HB_API_KEY || process.env.DEEPSEEK_API_KEY;
-
-// 智能拼接 URL
-const CHAT_URL = DYNAMIC_BASE_URL.endsWith('/v1') 
-    ? `${DYNAMIC_BASE_URL}/chat/completions` 
-    : `${DYNAMIC_BASE_URL}/chat/completions`;
-
-const DEEPSEEK_MODEL = "deepseek-flash";
-const REQUEST_TIMEOUT_MS = 120_000;
-const SYSTEM_PROMPT = "你是一个简洁、准确的中文助手。需要实时信息、新闻、价格、版本或可验证事实时，请使用联网搜索，并依据搜索结果回答；不确定时明确说明，不要编造事实。";
-
-export type ChatJsonObject = Readonly<Record<string, unknown>>;
-
-export interface ChatMessage {
-  readonly role: "system" | "user" | "assistant";
-  readonly content: string;
-  readonly reasoning_content?: string;
-  readonly server_tool_calls?: readonly ChatJsonObject[];
-  readonly annotations?: readonly ChatJsonObject[];
+interface Backend {
+  readonly name: string;
+  readonly weight: number;
+  readonly run: (query: string, limit: number, timeoutMs: number, signal?: AbortSignal) => Promise<Citation[]>;
 }
 
-export interface SearchSource {
-  readonly url: string;
-  readonly title: string;
-  readonly snippet: string | null;
-  readonly siteName: string | null;
-  readonly publishedAt: string | null;
+export interface BackendReport {
+  readonly name: string;
+  readonly ok: boolean;
+  readonly count: number;
+  readonly ms: number;
+  readonly error?: string;
 }
 
-export interface Citation {
-  readonly url: string;
-  readonly title: string;
-  readonly citedText: string | null;
-  readonly startIndex: number | null;
-  readonly endIndex: number | null;
+export interface SearchReport {
+  readonly query: string;
+  readonly queries: readonly string[];
+  readonly hits: readonly SearchHit[];
+  readonly backends: readonly BackendReport[];
 }
 
-export interface FailedSearch {
-  readonly action: string;
-  readonly code: string;
+function clip(text: string): string | null {
+  const value = text.replace(/\s+/g, " ").trim();
+  if (value.length === 0) return null;
+  return value.length > SNIPPET_LIMIT ? `${value.slice(0, SNIPPET_LIMIT)}…` : value;
 }
 
-export interface WebSearchResult {
-  readonly answer: string;
-  readonly sources: readonly SearchSource[];
-  readonly citations: readonly Citation[];
-  readonly failedSearches: readonly FailedSearch[];
-  readonly finishReason: string | null;
-  readonly assistantMessage: ChatMessage;
+function stripTags(html: string): string {
+  return cheerio.load(`<div>${html}</div>`)("div").text().replace(/\s+/g, " ").trim();
 }
 
-interface StreamState {
-  content: string;
-  reasoningContent: string;
-  serverToolCalls: readonly ChatJsonObject[] | undefined;
-  annotations: readonly ChatJsonObject[] | undefined;
-  eventSources: SearchSource[];
-  eventFailures: FailedSearch[];
-  finishReason: string | null;
-  done: boolean;
-}
+// ---------------------------------------------------------------- Bing
 
-export async function webSearch(query: string, history: ChatMessage[]): Promise<WebSearchResult> {
-    // 获取平台注入的环境变量
-    let baseUrl = process.env.HB_BASE_URL || "https://api.deepseek.com";
-    const apiKey = process.env.HB_API_KEY || process.env.DEEPSEEK_API_KEY;
-    
-    // 规范化 URL，确保最后拼接 /chat/completions
-    baseUrl = baseUrl.replace(/\/$/, ''); 
-    if (!baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) {
-        // 有些代理平台的 URL 可能不需要 /v1，我们根据实际情况判断
-        // 老师的文档里写了 /v1，所以我们先保留
-    }
-    const requestUrl = `${baseUrl}/chat/completions`;
-
+/**
+ * Bing 的 RSS 出口（format=rss）返回干净的 XML，含标题、真实链接、描述，
+ * 比直接解析结果页稳定得多；RSS 拿不到东西时再退回 HTML 结果页。
+ */
+const bing: Backend = {
+  name: "bing",
+  weight: 1.0,
+  async run(query, limit, timeoutMs, signal) {
     try {
-        const response = await fetch(requestUrl, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "Authorization": `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-                model: "deepseek-flash", // 平台指定的模型
-                messages: [
-                    { role: "system", content: "你是一个智能助手。请直接回答用户问题。" },
-                    ...history,
-                    { role: "user", content: query }
-                ],
-                stream: false // 平台不希望流式输出
-            }),
-            signal: AbortSignal.timeout(20000) // 20秒超时，防止被平台强杀
+      const rss = await searchBingRss(query, limit, timeoutMs, signal);
+      if (rss.length > 0) return rss;
+    } catch {
+      // 忽略，走 HTML 兜底
+    }
+    return searchBingHtml(query, limit, timeoutMs, signal);
+  },
+};
+
+async function searchBingRss(
+  query: string,
+  limit: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Citation[]> {
+  const chinese = /[\u4e00-\u9fa5]/.test(query);
+  const endpoint = chinese ? "https://cn.bing.com/search" : "https://www.bing.com/search";
+  const params = new URLSearchParams({ q: query, format: "rss", count: "20" });
+  if (chinese) params.set("setlang", "zh-CN");
+  else params.set("mkt", "en-US");
+
+  const { status, body } = await requestText(`${endpoint}?${params.toString()}`, {
+    timeoutMs,
+    signal,
+    headers: browserHeaders(),
+  });
+  if (status !== 200) throw new Error(`HTTP ${status}`);
+
+  const $ = cheerio.load(body, { xmlMode: true });
+  const items: Citation[] = [];
+
+  $("item").each((_, element) => {
+    if (items.length >= limit) return;
+    const node = $(element);
+    const url = normalizeUrl(node.find("link").first().text().trim());
+    const title = node.find("title").first().text().trim();
+    if (url === null || title.length < 4) return;
+
+    const description = stripTags(node.find("description").first().text());
+    items.push({
+      title,
+      url,
+      siteName: hostOf(url),
+      snippet: clip(description),
+      publishedAt: dateFrom(`${description} ${title}`),
+    });
+  });
+
+  return items;
+}
+
+async function searchBingHtml(
+  query: string,
+  limit: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Citation[]> {
+  const chinese = /[\u4e00-\u9fa5]/.test(query);
+  const endpoint = chinese ? "https://cn.bing.com/search" : "https://www.bing.com/search";
+  const params = new URLSearchParams({ q: query, count: "20" });
+  if (chinese) {
+    params.set("setlang", "zh-CN");
+    params.set("ensearch", "0");
+  } else {
+    params.set("mkt", "en-US");
+  }
+
+  const { status, body } = await requestText(`${endpoint}?${params.toString()}`, {
+    timeoutMs,
+    signal,
+    headers: browserHeaders(),
+  });
+  if (status !== 200) throw new Error(`HTTP ${status}`);
+
+  const $ = cheerio.load(body);
+  const items: Citation[] = [];
+
+  $("li.b_algo").each((_, element) => {
+    if (items.length >= limit) return;
+    const node = $(element);
+    const anchor = node.find("h2 a").first();
+    const url = normalizeUrl(anchor.attr("href") ?? "");
+    const title = anchor.text().replace(/\s+/g, " ").trim();
+    if (url === null || title.length < 4) return;
+
+    const snippet = node.find(".b_caption p, .b_lineclamp2, .b_lineclamp3, .b_lineclamp4, p").first().text();
+    items.push({
+      title,
+      url,
+      siteName: hostOf(url),
+      snippet: clip(snippet),
+      publishedAt: dateFrom(node.text()),
+    });
+  });
+
+  return items;
+}
+
+// ---------------------------------------------------------------- 360
+
+const so360: Backend = {
+  name: "so360",
+  weight: 0.92,
+  async run(query, limit, timeoutMs, signal) {
+    const params = new URLSearchParams({ q: query, pn: "1" });
+    const { status, body } = await requestText(`https://www.so.com/s?${params.toString()}`, {
+      timeoutMs,
+      signal,
+      headers: browserHeaders({ Referer: "https://www.so.com/" }),
+    });
+    if (status !== 200) throw new Error(`HTTP ${status}`);
+
+    const $ = cheerio.load(body);
+    const items: Citation[] = [];
+
+    $("li.res-list").each((_, element) => {
+      if (items.length >= limit) return;
+      const node = $(element);
+      const anchor = node.find("h3 a").first();
+      const raw = anchor.attr("href") ?? "";
+      const url = normalizeUrl(raw.startsWith("/") ? `https://www.so.com${raw}` : raw);
+      const title = anchor.text().replace(/\s+/g, " ").trim();
+      if (url === null || title.length < 4) return;
+
+      const snippet = node.find(".res-desc, .res-comm-con").first().text();
+      const siteName = (node.find(".res-linkinfo cite").first().text().trim() || hostOf(url) || "").trim();
+      items.push({
+        title,
+        url,
+        siteName: siteName.length > 0 ? siteName : null,
+        snippet: clip(snippet),
+        publishedAt: dateFrom(node.text()),
+      });
+    });
+
+    return items;
+  },
+};
+
+// ---------------------------------------------------------------- 百度
+
+/**
+ * 百度对请求头很敏感，带上完整的 Sec-Fetch-* 才会返回结果页。
+ * 结果链接是 /link?url=... 的 302 跳转，web_fetch 会跟到真实地址。
+ */
+const baidu: Backend = {
+  name: "baidu",
+  weight: 1.05,
+  async run(query, limit, timeoutMs, signal) {
+    const params = new URLSearchParams({ wd: query, rn: "20" });
+    const { status, body } = await requestText(`https://www.baidu.com/s?${params.toString()}`, {
+      timeoutMs,
+      signal,
+      headers: browserHeaders({ Referer: "https://www.baidu.com/" }),
+    });
+    if (status !== 200) throw new Error(`HTTP ${status}`);
+    if (body.includes("百度安全验证") || body.includes("wappass.baidu.com")) {
+      throw new Error("触发百度安全验证，稍后重试");
+    }
+
+    const $ = cheerio.load(body);
+    const items: Citation[] = [];
+    const seen = new Set<string>();
+
+    $("div.result, div.result-molecule, div.result-op").each((_, element) => {
+      if (items.length >= limit) return;
+      const node = $(element);
+      const anchor = node.find("h3 a").first();
+      const title = anchor.text().replace(/\s+/g, " ").trim();
+      const raw = anchor.attr("href") ?? "";
+      const url = normalizeUrl(raw.startsWith("http://") ? `https://${raw.slice(7)}` : raw);
+      if (url === null || title.length < 4) return;
+      // 过滤图片/地图/视频等站内聚合页，它们不是可引用的网页内容
+      if (/^https:\/\/(image|map|v|graph)\.baidu\.com\//.test(url)) return;
+      if (/^https:\/\/www\.baidu\.com\/s\?/.test(url)) return;
+
+      const key = titleKey(title);
+      if (seen.has(key)) return;
+      seen.add(key);
+
+      // 站点名：避开“查看此网页的中文翻译”这类提示文字
+      let label = "";
+      node.find(".c-color-gray, [class*=source], [class*=site]").each((__, candidate) => {
+        if (label.length > 0) return;
+        const text = $(candidate).text().trim();
+        if (text.length === 0 || text.length > 14) return;
+        if (/(翻译|网页|快照|广告|举报|更多)/.test(text)) return;
+        label = text;
+      });
+
+      const snippet = node.text().replace(title, " ").replace(/\s+/g, " ").trim();
+      items.push({
+        title,
+        url,
+        siteName: label.length > 0 ? label : hostOf(url),
+        snippet: clip(snippet),
+        publishedAt: dateFrom(snippet),
+      });
+    });
+
+    return items;
+  },
+};
+
+// ---------------------------------------------------------------- DuckDuckGo（可选）
+
+const duckduckgo: Backend = {
+  name: "duckduckgo",
+  weight: 0.8,
+  async run(query, limit, timeoutMs, signal) {
+    const params = new URLSearchParams({ q: query, kl: "cn-zh" });
+    const { status, body } = await requestText(`https://html.duckduckgo.com/html/?${params.toString()}`, {
+      timeoutMs,
+      signal,
+      headers: browserHeaders(),
+    });
+    if (status !== 200) throw new Error(`HTTP ${status}`);
+
+    const $ = cheerio.load(body);
+    const items: Citation[] = [];
+
+    $(".result").each((_, element) => {
+      if (items.length >= limit) return;
+      const node = $(element);
+      const anchor = node.find("a.result__a").first();
+      let url = anchor.attr("href") ?? "";
+      const wrapped = /[?&]uddg=([^&]+)/.exec(url);
+      if (wrapped !== null) url = decodeURIComponent(wrapped[1]);
+      const normalized = normalizeUrl(url);
+      const title = anchor.text().replace(/\s+/g, " ").trim();
+      if (normalized === null || title.length < 4) return;
+
+      items.push({
+        title,
+        url: normalized,
+        siteName: hostOf(normalized),
+        snippet: clip(node.find(".result__snippet").text()),
+        publishedAt: null,
+      });
+    });
+
+    return items;
+  },
+};
+
+// ---------------------------------------------------------------- SearXNG（可选）
+
+const searxng: Backend = {
+  name: "searxng",
+  weight: 0.85,
+  async run(query, limit, timeoutMs, signal) {
+    const base = process.env.SEARXNG_URL?.trim();
+    if (base === undefined || base.length === 0) throw new Error("未配置 SEARXNG_URL");
+
+    const params = new URLSearchParams({ q: query, format: "json", language: "zh-CN" });
+    const { status, body } = await requestText(`${base.replace(/\/+$/, "")}/search?${params.toString()}`, {
+      timeoutMs,
+      signal,
+      headers: browserHeaders({ Accept: "application/json" }),
+    });
+    if (status !== 200) throw new Error(`HTTP ${status}`);
+
+    const payload = JSON.parse(body) as { results?: readonly Record<string, unknown>[] };
+    const items: Citation[] = [];
+
+    for (const row of payload.results ?? []) {
+      if (items.length >= limit) break;
+      const url = normalizeUrl(typeof row.url === "string" ? row.url : "");
+      const title = typeof row.title === "string" ? row.title.trim() : "";
+      if (url === null || title.length < 4) continue;
+      items.push({
+        title,
+        url,
+        siteName: hostOf(url),
+        snippet: clip(typeof row.content === "string" ? row.content : ""),
+        publishedAt: typeof row.publishedDate === "string" ? row.publishedDate.slice(0, 10) : null,
+      });
+    }
+
+    return items;
+  },
+};
+
+const ALL_BACKENDS: Readonly<Record<string, Backend>> = { baidu, bing, so360, duckduckgo, searxng };
+
+/** 读取 SEARCH_BACKENDS（逗号分隔），默认 baidu + bing + so360。 */
+export function enabledBackends(): Backend[] {
+  const raw = (process.env.SEARCH_BACKENDS ?? "baidu,bing,so360")
+    .split(",")
+    .map((name) => name.trim().toLowerCase())
+    .filter((name) => name.length > 0);
+
+  const picked = raw
+    .map((name) => ALL_BACKENDS[name])
+    .filter((backend): backend is Backend => backend !== undefined);
+
+  return picked.length > 0 ? picked : [baidu, bing, so360];
+}
+
+/**
+ * 查询变体：原句 + 去掉疑问/客套词后的关键词串。
+ * 中文问法经常带“截止到…、一共、是多少”，直接搜会稀释关键词。
+ */
+export function variantQueries(query: string): string[] {
+  const base = query.trim();
+  const list = [base];
+  const stripped = base
+    .replace(/(截止到?|截至|请问|帮我|帮忙|查一下|查询一下|告诉我|我想知道|一共|总共|大概)/g, " ")
+    .replace(/[？?！!。，,、\s]+/g, " ")
+    .trim();
+  if (stripped.length >= 4 && stripped !== base) list.push(stripped);
+  return list.slice(0, 2);
+}
+
+/** 查询关键词，用于过滤跑题结果。 */
+export function queryTokens(query: string): string[] {
+  const cleaned = query
+    .replace(/[？?！!。，,、：:；;""''（）()《》【】[\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const tokens = cleaned.split(" ").filter((token) => token.length >= 2);
+  if (tokens.length > 0) return tokens;
+  return cleaned.length >= 2 ? [cleaned] : [];
+}
+
+function isRelevant(hit: Citation, tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return true;
+  const text = `${hit.title} ${hit.snippet ?? ""}`.toLowerCase();
+  return tokens.some((token) => text.includes(token.toLowerCase()));
+}
+
+function titleKey(title: string): string {
+  return title.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, "").toLowerCase();
+}
+
+function urlKey(url: string): string {
+  return url.replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
+}
+
+/** 搜索引擎自己的跳转链接（360 的 /link、Bing 的 /ck）。 */
+function isRedirectUrl(url: string): boolean {
+  return /(so\.com\/link|bing\.com\/ck|duckduckgo\.com\/l)/.test(url);
+}
+
+interface Accumulator {
+  title: string;
+  url: string;
+  siteName: string | null;
+  snippet: string | null;
+  publishedAt: string | null;
+  score: number;
+  backends: Set<string>;
+}
+
+/** RRF 融合 + 两级去重 + 关键词相关性过滤。 */
+export function fuse(
+  contributions: readonly { readonly backend: string; readonly weight: number; readonly hits: readonly Citation[] }[],
+  limit: number,
+  query = "",
+): SearchHit[] {
+  const buckets = new Map<string, Accumulator>();
+
+  for (const contribution of contributions) {
+    contribution.hits.forEach((hit, index) => {
+      const byTitle = titleKey(hit.title);
+      const key = byTitle.length >= 6 ? `t:${byTitle}` : `u:${urlKey(hit.url)}`;
+      const score = contribution.weight / (RRF_K + index + 1);
+
+      const current = buckets.get(key);
+      if (current === undefined) {
+        buckets.set(key, {
+          title: hit.title,
+          url: hit.url,
+          siteName: hit.siteName,
+          snippet: hit.snippet,
+          publishedAt: hit.publishedAt,
+          score,
+          backends: new Set([contribution.backend]),
         });
-
-        if (!response.ok) {
-            const errText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errText}`);
-        }
-
-        const data: any = await response.json();
-        const assistantMessage = data.choices[0].message;
-
-        return {
-            answer: assistantMessage.content || "无回答",
-            sources: [],
-            failedSearches: [],
-            assistantMessage: assistantMessage,
-            finishReason: data.choices[0].finish_reason,
-            citations: []
-        };
-
-    } catch (error: any) {
-        // 必须返回合法的结构，防止程序崩溃
-        return {
-            answer: `搜索遇到错误: ${error.message}`,
-            sources: [],
-            failedSearches: [{ action: "fetch", code: error.message }],
-            assistantMessage: { role: 'assistant', content: error.message },
-            citations: []
-        };
-    }
-}
-
-// ==========================================
-// 补全的底层解析函数
-// ==========================================
-
-function createStreamState(): StreamState {
-  return { content: "", reasoningContent: "", serverToolCalls: undefined, annotations: undefined, eventSources: [], eventFailures: [], finishReason: null, done: false };
-}
-
-async function consumeEventStream(body: NonNullable<Response["body"]>, state: StreamState): Promise<void> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let dataLines: string[] = [];
-
-  const dispatch = (): void => {
-    if (dataLines.length === 0) return;
-    const data = dataLines.join("\n");
-    dataLines = [];
-    handleStreamData(data, state);
-  };
-
-  const processLine = (line: string): void => {
-    if (line.length === 0) { dispatch(); return; }
-    if (line.startsWith(":")) return;
-    const colon = line.indexOf(":");
-    const field = colon === -1 ? line : line.slice(0, colon);
-    if (field !== "data") return;
-    const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
-    dataLines.push(value);
-  };
-
-  const processBuffer = (flush: boolean): void => {
-    while (!state.done) {
-      const match = /\r\n|\r|\n/.exec(buffer);
-      if (match === null) break;
-      if (!flush && match[0] === "\r" && match.index === buffer.length - 1) break;
-      const line = buffer.slice(0, match.index);
-      buffer = buffer.slice(match.index + match[0].length);
-      processLine(line);
-    }
-    if (flush && buffer.length > 0) { processLine(buffer); buffer = ""; }
-  };
-
-  try {
-    while (!state.done) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      processBuffer(false);
-    }
-    buffer += decoder.decode();
-    processBuffer(true);
-    dispatch();
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-function handleStreamData(data: string, state: StreamState): void {
-  if (data === "[DONE]") { state.done = true; return; }
-  try {
-    const payload = JSON.parse(data);
-    handleStreamPayload(payload, state);
-  } catch (error) {
-    throw new Error("API 返回了无法解析的流式 JSON。", { cause: error });
-  }
-}
-
-function handleStreamPayload(payload: unknown, state: StreamState): void {
-  if (!isRecord(payload) || payload.type === "error") return;
-  const { choices } = payload;
-  if (!Array.isArray(choices)) return;
-  for (const choice of choices) {
-    if (!isRecord(choice)) continue;
-    if (typeof choice.finish_reason === "string") state.finishReason = choice.finish_reason;
-    if (isRecord(choice.server_tool_event)) handleServerToolEvent(choice.server_tool_event, state);
-    const { delta } = choice;
-    if (!isRecord(delta)) continue;
-    if (typeof delta.content === "string") state.content += delta.content;
-    if (typeof delta.reasoning_content === "string") state.reasoningContent += delta.reasoning_content;
-    if (Array.isArray(delta.server_tool_calls)) state.serverToolCalls = delta.server_tool_calls.filter(isRecord);
-    if (Array.isArray(delta.annotations)) state.annotations = delta.annotations.filter(isRecord);
-  }
-}
-
-function handleServerToolEvent(event: ChatJsonObject, state: StreamState): void {
-  if (event.type !== "call_completed" || !isRecord(event.call)) return;
-  state.eventSources.push(...readSearchSources(event.call.sources));
-  if (event.call.status === "failed") state.eventFailures.push(readFailedSearch(event.call));
-}
-
-function collectSources(serverToolCalls: readonly ChatJsonObject[] | undefined, eventSources: readonly SearchSource[], annotations: readonly ChatJsonObject[] | undefined): SearchSource[] {
-  const sources = new Map<string, SearchSource>();
-  for (const source of eventSources) addSource(sources, source);
-  if (serverToolCalls !== undefined) {
-    for (const step of serverToolCalls) {
-      const { calls } = step;
-      if (!Array.isArray(calls)) continue;
-      for (const call of calls) {
-        if (isRecord(call)) for (const source of readSearchSources(call.sources)) addSource(sources, source);
+        return;
       }
-    }
-  }
-  for (const citation of readCitations(annotations)) {
-    addSource(sources, { url: citation.url, title: citation.title, snippet: citation.citedText, siteName: null, publishedAt: null });
-  }
-  return [...sources.values()];
-}
 
-function collectFailedSearches(serverToolCalls: readonly ChatJsonObject[] | undefined, eventFailures: readonly FailedSearch[]): FailedSearch[] {
-  const failures = new Map<string, FailedSearch>();
-  for (const failure of eventFailures) failures.set(`${failure.action}\u0000${failure.code}`, failure);
-  if (serverToolCalls !== undefined) {
-    for (const step of serverToolCalls) {
-      const { calls } = step;
-      if (!Array.isArray(calls)) continue;
-      for (const call of calls) {
-        if (isRecord(call) && call.status === "failed") {
-          const failure = readFailedSearch(call);
-          failures.set(`${failure.action}\u0000${failure.code}`, failure);
-        }
+      current.score += score;
+      current.backends.add(contribution.backend);
+      if (current.snippet === null && hit.snippet !== null) current.snippet = hit.snippet;
+      if (current.publishedAt === null && hit.publishedAt !== null) current.publishedAt = hit.publishedAt;
+      // 同一篇文章：优先保留可直接抓取的真实链接
+      if (isRedirectUrl(current.url) && !isRedirectUrl(hit.url)) {
+        current.url = hit.url;
+        current.siteName = hit.siteName;
       }
-    }
-  }
-  return [...failures.values()];
-}
-
-function readSearchSources(value: unknown): SearchSource[] {
-  if (!Array.isArray(value)) return [];
-  const sources: SearchSource[] = [];
-  for (const item of value) {
-    if (!isRecord(item) || typeof item.url !== "string" || item.url.length === 0) continue;
-    const title = typeof item.title === "string" && item.title.length > 0 ? item.title : item.url;
-    const snippet = typeof item.snippet === "string" && item.snippet.trim().length > 0 ? item.snippet.trim() : null;
-    const siteName = typeof item.site_name === "string" && item.site_name.trim().length > 0 ? item.site_name.trim() : null;
-    const publishedAt = typeof item.published_at === "string" ? item.published_at : typeof item.date === "string" ? item.date : null;
-    sources.push({ url: item.url, title, snippet, siteName, publishedAt });
-  }
-  return sources;
-}
-
-function readCitations(value: readonly ChatJsonObject[] | undefined): Citation[] {
-  if (value === undefined) return [];
-  const citations: Citation[] = [];
-  for (const item of value) {
-    if (item.type !== "url_citation" || !isRecord(item.url_citation)) continue;
-    const location = item.url_citation;
-    if (typeof location.url !== "string" || location.url.length === 0) continue;
-    citations.push({
-      url: location.url,
-      title: typeof location.title === "string" && location.title.length > 0 ? location.title : location.url,
-      citedText: typeof location.cited_text === "string" && location.cited_text.trim().length > 0 ? location.cited_text.trim() : null,
-      startIndex: typeof location.start_index === "number" ? location.start_index : null,
-      endIndex: typeof location.end_index === "number" ? location.end_index : null,
     });
   }
-  return citations;
+
+  const tokens = queryTokens(query);
+  const scored = [...buckets.values()]
+    .map((item) => ({
+      title: item.title,
+      url: item.url,
+      siteName: item.siteName,
+      snippet: item.snippet,
+      publishedAt: item.publishedAt,
+      // 多后端共识额外加权
+      score: item.score + (item.backends.size - 1) * 0.05,
+      backends: [...item.backends],
+    }))
+    // 过滤搜索引擎自身的广告中转页（可用的 /link 跳转除外）
+    .filter((item) => {
+      try {
+        const parsed = new URL(item.url);
+        const host = parsed.hostname.replace(/^www\./, "");
+        if (host === "bing.com" || host === "so.com") return parsed.pathname.startsWith("/link");
+        return true;
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const relevant = scored.filter((hit) => isRelevant(hit, tokens));
+  // 相关结果太少说明过滤过严，退回完整列表，避免把有效信息丢掉
+  return (relevant.length >= 3 ? relevant : scored).slice(0, limit);
 }
 
-function readFailedSearch(call: ChatJsonObject): FailedSearch {
-  const error = isRecord(call.error) ? call.error : undefined;
-  return {
-    action: readActionLabel(call.action),
-    code: error !== undefined && typeof error.code === "string" ? error.code : "unknown",
+interface CacheEntry {
+  readonly at: number;
+  readonly report: SearchReport;
+}
+
+const cache = new Map<string, CacheEntry>();
+const CACHE_TTL_MS = 120_000;
+
+export interface MultiSearchOptions {
+  readonly limit?: number;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  readonly useCache?: boolean;
+}
+
+/** 多后端并行检索 + 融合。 */
+export async function multiSearch(query: string, options: MultiSearchOptions = {}): Promise<SearchReport> {
+  const limit = options.limit ?? 8;
+  const timeoutMs = options.timeoutMs ?? SEARCH_TIMEOUT_MS;
+  const queries = variantQueries(query);
+  const backends = enabledBackends();
+  const cacheKey = `${queries.join("|")}::${limit}::${backends.map((backend) => backend.name).join(",")}`;
+
+  if (options.useCache !== false) {
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined && Date.now() - cached.at < CACHE_TTL_MS) {
+      log(dim("  [search] 命中缓存"));
+      return cached.report;
+    }
+  }
+
+  const tasks: Promise<{ backend: Backend; hits: Citation[]; ms: number; error?: string }>[] = [];
+  for (const backend of backends) {
+    for (const variant of queries) {
+      const startedAt = Date.now();
+      tasks.push(
+        backend.run(variant, 10, timeoutMs, options.signal)
+          .then((hits) => ({ backend, hits, ms: Date.now() - startedAt }))
+          .catch((error: unknown) => ({
+            backend,
+            hits: [] as Citation[],
+            ms: Date.now() - startedAt,
+            error: error instanceof Error ? error.message : String(error),
+          })),
+      );
+    }
+  }
+
+  const settled = await Promise.all(tasks);
+
+  const contributions: { backend: string; weight: number; hits: readonly Citation[] }[] = [];
+  const reports = new Map<string, { ok: boolean; count: number; ms: number; error?: string }>();
+
+  for (const item of settled) {
+    contributions.push({ backend: item.backend.name, weight: item.backend.weight, hits: item.hits });
+    const previous = reports.get(item.backend.name);
+    reports.set(item.backend.name, {
+      ok: (previous?.ok ?? false) || item.error === undefined,
+      count: (previous?.count ?? 0) + item.hits.length,
+      ms: Math.max(previous?.ms ?? 0, item.ms),
+      error: item.error ?? previous?.error,
+    });
+  }
+
+  const hits = fuse(contributions, limit, query);
+  const report: SearchReport = {
+    query,
+    queries,
+    hits,
+    backends: [...reports.entries()].map(([name, value]) => ({ name, ...value })),
   };
+
+  if (cache.size > 50) cache.clear();
+  cache.set(cacheKey, { at: Date.now(), report });
+
+  return report;
 }
 
-function readActionLabel(action: unknown): string {
-  if (!isRecord(action)) return "搜索";
-  if (action.type === "search" && Array.isArray(action.queries)) {
-    const queries = action.queries.filter((query): query is string => typeof query === "string");
-    return queries.length > 0 ? `搜索 ${queries.join("、")}` : "搜索";
+/** 后端状态的一行摘要，便于 CLI / trace 复盘。 */
+export function describeBackends(report: SearchReport): string {
+  return report.backends
+    .map((item) => (item.ok ? `${item.name} ${item.count} 条/${item.ms}ms` : `${item.name} 失败(${item.error ?? "unknown"})`))
+    .join(" · ");
+}
+
+/** 把融合结果渲染成给模型看的文本。 */
+export function renderHits(report: SearchReport): string {
+  if (report.hits.length === 0) {
+    return `检索式「${report.query}」没有返回结果（后端状态：${describeBackends(report)}）。`;
   }
-  if (action.type === "open_page" && typeof action.url === "string") return `打开 ${action.url}`;
-  return typeof action.type === "string" ? action.type : "搜索";
-}
 
-function addSource(sources: Map<string, SearchSource>, source: SearchSource): void {
-  const existing = sources.get(source.url);
-  if (existing === undefined) { sources.set(source.url, source); return; }
-  sources.set(source.url, {
-    url: existing.url,
-    title: existing.title === existing.url ? source.title : existing.title,
-    snippet: existing.snippet ?? source.snippet,
-    siteName: existing.siteName ?? source.siteName,
-    publishedAt: existing.publishedAt ?? source.publishedAt,
+  const lines = report.hits.map((hit, index) => {
+    const meta = [hit.siteName ?? hostOf(hit.url) ?? "", hit.publishedAt ?? "", `命中:${hit.backends.join("/")}`]
+      .filter((part) => part.length > 0)
+      .join(" · ");
+    return [
+      `[${index + 1}] ${hit.title}`,
+      `URL: ${hit.url}`,
+      `来源: ${meta}`,
+      `摘要: ${hit.snippet ?? "（无摘要）"}`,
+    ].join("\n");
   });
+
+  return [
+    `检索式: ${report.queries.join(" | ")}`,
+    `后端状态: ${describeBackends(report)}`,
+    "",
+    lines.join("\n\n"),
+  ].join("\n");
 }
 
-function readApiErrorFromBody(rawBody: string): string | undefined {
-  const trimmed = rawBody.trim();
-  if (trimmed.length === 0) return undefined;
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (isRecord(parsed) && isRecord(parsed.error) && typeof parsed.error.message === "string") return parsed.error.message;
-    return trimmed.slice(0, 300);
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return trimmed.slice(0, 300);
-  }
-}
+export const webSearchTool: ToolDefinition = {
+  name: "web_search",
+  description: "多搜索引擎（Bing、360 等）并行检索并按 RRF 融合，返回标题、链接、摘要。适合查最新事实、数字、新闻。",
+  parameters: {
+    type: "object",
+    properties: {
+      query: { type: "string", description: "检索关键词，尽量具体，可包含人名、年份、机构名" },
+      limit: { type: "number", description: "返回条数，默认 8，最大 15" },
+    },
+    required: ["query"],
+    additionalProperties: false,
+  },
+  async handler(args, ctx) {
+    const query = String(args.query ?? "").trim();
+    if (query.length === 0) throw new Error("query 不能为空");
+    const requested = Number(args.limit ?? 8);
+    const limit = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 3), 15) : 8;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+    const report = await multiSearch(query, {
+      limit,
+      timeoutMs: Math.max(4_000, Math.min(SEARCH_TIMEOUT_MS, ctx.deadline - Date.now() - 1_000)),
+      signal: ctx.signal,
+    });
 
-// ==========================================
-// Bing 搜索和总结函数
-// ==========================================
+    ctx.log(`  后端状态: ${describeBackends(report)} · 融合后 ${report.hits.length} 条`);
 
-export async function bingSearch(query: string): Promise<WebSearchResult> {
-    try {
-        const res = await fetch(`https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=zh-CN`, {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }
-        });
-        const html = await res.text();
-        const $ = cheerio.load(html);
-        const sources: any[] = [];
-        $('li.b_algo').each((i, el) => {
-            if (i >= 3) return; 
-            const title = $(el).find('h2').text();
-            const url = $(el).find('h2 a').attr('href') || '';
-            const snippet = $(el).find('.b_caption p').text() || '';
-            if (url) sources.push({ title, url, snippet });
-        });
-        return {
-            answer: `Bing 搜索完成，找到 ${sources.length} 条结果。`,
-            sources: sources,
-            failedSearches: [] as any[],
-            assistantMessage: { role: 'assistant', content: 'Bing 搜索完成' },
-            finishReason: 'stop'
-        } as any;
-    } catch (e: any) {
-        return {
-            answer: `Bing 搜索失败: ${e.message}`,
-            sources: [],
-            failedSearches: [{ action: 'bing_search', code: 'FETCH_ERROR' }],
-            assistantMessage: { role: 'assistant', content: `搜索失败: ${e.message}` },
-            finishReason: 'error'
-        } as any;
-    }
-}
-
-export async function summarizeContent(query: string, content: string, apiKey: string): Promise<string> {
-    console.log(`  [Agent] 正在进行大模型总结...`);
-    try {
-        const res = await fetch(CHAT_URL, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "Authorization": `Bearer ${DYNAMIC_API_KEY}`
-            },
-            body: JSON.stringify({
-                model: "deepseek-chat",
-                messages: [
-                    { role: "system", content: `你是一个专业的网页调研助手。请根据提供的网页内容，简洁明了地回答用户的问题。
-                    要求：
-                    1. 必须使用 Markdown 格式排版。
-                    2. 开头直接给出一个总体结论。
-                    3. 如果涉及具体信息，请提取关键点并分条列出，可以使用加粗小标题，例如：### 📌 核心信息、### 📝 详细进展。
-                    4. 严禁废话，不要重复网页原文，要像新闻简报一样专业。` },
-                    { role: "user", content: `问题：${query}\n\n网页内容：${content}` }
-                ]
-            })
-        });
-        const data: any = await res.json();
-        return data.choices[0].message.content;
-    } catch (e: any) {
-        return `总结失败: ${e.message}`;
-    }
-}
+    return {
+      text: renderHits(report),
+      citations: report.hits.map((hit) => ({
+        title: hit.title,
+        url: hit.url,
+        siteName: hit.siteName,
+        snippet: hit.snippet,
+        publishedAt: hit.publishedAt,
+      })),
+      meta: {
+        queries: report.queries,
+        backends: report.backends,
+        hits: report.hits.length,
+      },
+    };
+  },
+};

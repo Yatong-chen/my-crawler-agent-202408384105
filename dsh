@@ -1,8 +1,5 @@
 #!/bin/bash
+# dsh —— 评测入口包装：把 --baseurl / --key / prompt 原样交给 runner.ts
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 cd "$DIR" || exit 1
-
-# 【新增这一行】把你收到的参数原封不动写进一个文件
-echo "执行参数: $@" >> /tmp/hb_full_args.log
-
 exec npx tsx "$DIR/runner.ts" "$@"

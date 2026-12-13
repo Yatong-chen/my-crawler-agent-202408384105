@@ -1,49 +1,164 @@
 # my-crawler-agent
 
-一个使用 DeepSeek Chat API 的极简 TypeScript 终端对话 Agent。`tools/web-search.ts` 使用 `deepseek-flash` 模型，并通过 `deepseek_web_search` 服务端工具完成真实联网搜索。回答下方的“联网搜索”区域会列出引用来源的标题、站点、日期、链接和摘要。
+数据爬虫课程项目：一个**多搜索引擎融合 + 网页正文抓取**的最小形态终端 Agent。
 
-## 环境
+核心目标是三件事：`core` 里保持一个足够简单的 Agent 骨架，`tools` 里把 web-search / web-fetch 做扎实，`dsh` 提供命令行聊天形态。CLI 和评测入口（`runner.ts`）共用同一套 Agent 与工具，本地跑通的行为就是被评判的行为。
 
-- Node.js 20+
-- 项目根目录下的 `.env` 文件
+## 一、架构
 
-`.env` 至少需要包含：
-
-```dotenv
-DEEPSEEK_API_KEY=你的密钥
+```
+                    ┌──────────────────────────────┐
+   终端输入 ────────▶│  index.ts（命令行聊天 TUI）   │
+                    └──────────────┬───────────────┘
+                                   │
+                    ┌──────────────▼───────────────┐
+   评测输入 ────────▶│ core/agent.ts（MinimalAgent） │
+   dsh/runner.ts    │  1. 预检索（保证爬虫必跑）     │
+                    │  2. 模型 ⇄ 工具 循环           │
+                    │  3. 时间预算 / 兜底作答        │
+                    └──────┬───────────────┬───────┘
+                           │               │
+              ┌────────────▼───┐   ┌───────▼────────┐
+              │ web_search     │   │ web_fetch      │
+              │ 多后端并行检索 │   │ 正文抓取+清洗  │
+              └────┬───────┬───┘   └───────┬────────┘
+                   │       │               │
+              ┌────▼──┐ ┌──▼───┐ ┌──▼───┐   ┌─────▼─────────────┐
+              │ 百度  │ │ Bing │ │ 360  │   │ cheerio 正文打分   │
+              └───────┘ └──────┘ └──────┘   │ 编码嗅探/去噪/截断 │
+                   │        │        │      └───────────────────┘
+                   └────────┴───┬────┘
+                     RRF 融合 / 两级去重
 ```
 
-## 运行
+## 二、模块职责
 
-```sh
+| 路径 | 作用 |
+| --- | --- |
+| `core/agent.ts` | 最小 Agent：工具注册表 + `tool_calls` 循环 + 时间预算 + 兜底作答，约 200 行 |
+| `core/llm.ts` | Chat Completions 客户端，支持 `tools` / `tool_choice`，带超时与一次重试 |
+| `core/trace.ts` | 运行轨迹记录，输出 `seq / turn / time / role / content` 的 JSONL |
+| `core/log.ts` | 统一日志出口，CLI 走 stdout，评测走 stderr，避免污染结果块 |
+| `tools/web-search.ts` | 多后端并行检索 + RRF 融合 + 缓存 + 后端状态报告 |
+| `tools/web-fetch.ts` | 抓取网页、编码嗅探、去噪、正文容器打分、截断 |
+| `tools/http.ts` | 请求公共层：浏览器 headers、重定向、GBK 解码、URL 规范化 |
+| `index.ts` | 命令行聊天：`/help` `/clear` `/exit`，打印工具调用与来源 |
+| `runner.ts` | 评测入口：`--baseurl / --key / prompt`，产出 `answer.txt` + trace + `<hb_result>` |
+| `selftest.ts` | 爬虫链路自检，不调用大模型，现场演示用 |
+
+## 三、web-search：多后端融合
+
+各后端只负责「关键词 → 若干条 `{标题, 链接, 摘要}`」，彼此独立、并行执行：
+
+- **baidu**：`www.baidu.com/s`，补齐 `Sec-Fetch-*` 等浏览器头后解析 `div.result`，链接为 `baidu.com/link?url=`（302 可正常解析出真实 URL），过滤 `image / map / v / graph` 等站内聚合子域；
+- **bing**：优先请求 `cn.bing.com/search?format=rss` 解析 `<item>`，RSS 为空时退回 `li.b_algo` HTML；
+- **so360**：`www.so.com/s`，解析 `li.res-list`，站点名取 `cite`；
+- **duckduckgo**（可选）：`html.duckduckgo.com`，解 `uddg` 跳转参数；
+- **searxng**（可选）：自建实例 JSON API，通过 `SEARXNG_URL` 配置。
+
+默认启用 `baidu,bing,so360` 三个后端（`SEARCH_BACKENDS` 可改）。百度中文召回最全但最慢，Bing 最快，360 用于补漏与交叉验证：某一条结果被两个以上后端同时命中，说明它更可能是权威页面。
+
+融合分两步：
+
+1. **查询变体**：原句 + 去掉「截止到 / 请问 / 一共 / 是多少」这类词的关键词串，两个变体各跑一遍，提升召回；
+2. **RRF 融合**：`score = Σ weight / (10 + rank)`（权重 baidu 1.05、bing 1.00、so360 0.92），同一结果被多后端命中分数累加，另外给「多后端共识」再加 0.05；URL 与标题两级去重，同一篇文章优先保留真实站点链接而不是搜索跳转链接。
+
+单个后端超时或反爬失败不会影响整体，`BackendReport` 会记录每个后端的命中数和耗时，CLI、`selftest` 与 trace 里都能看到，例如：
+
+```
+后端状态: baidu 20 条/5578ms · bing 20 条/761ms · so360 12 条/3062ms · 融合后 8 条
+```
+
+## 四、web-fetch：正文抓取
+
+1. 浏览器化请求：真实 UA / `Accept-Language` / `Referer`，跟随 302，限制 3MB；
+2. 编码嗅探：先看 `Content-Type`，再看 `<meta charset>`，`gb2312 / gbk / gb18030` 统一用 `gb18030` 解码，避免中文站乱码；
+3. 去噪：删除 `script / style / nav / header / footer / aside` 及评论、分享、相关推荐等容器；
+4. 正文打分：在 `article / main / [class*=article-content] / .rich_media_content` 等候选容器里按「字数 + 段落数 × 60」取最优块，不理想则退回全部 `<p>` 拼接；
+5. 输出标题、落地 URL、发布时间、正文片段（默认 3000 字）。
+
+部分站点（知乎、百度百科等）对非浏览器请求直接返回 403，此时工具会返回可读的失败原因，Agent 转而使用搜索摘要作答；也可以在 `.env` 里配置 `FETCH_PROXY_TEMPLATE` 接第三方阅读器兜底。
+
+## 五、使用
+
+```bash
 npm install
+
+# 命令行聊天
 npm start
-```
 
-也可以直接运行：
+# 只跑爬虫链路（不消耗模型额度，演示/自检用）
+npm run selftest
+npm run selftest -- "知乎 赵泠 回答 数量"
 
-```sh
-npx tsx index.ts
-```
-
-启动后直接输入问题：
-
-```text
-你 › DeepSeek 是什么？
-```
-
-聊天命令：
-
-- `/clear`：清空当前对话上下文。
-- `/exit`、`quit` 或 `q`：退出。
-
-类型检查：
-
-```sh
+# 类型检查
 npm run typecheck
 ```
 
-## 结构
+聊天示例：
 
-- `index.ts`：基于 `prompts` 的终端对话 TUI。
-- `tools/web-search.ts`：读取 `.env`，调用 DeepSeek Chat API 的流式联网搜索，并整理来源与引用。
+```
+你 › 截止到 2026 年 12 月 9 日，知乎大 V 赵泠一共回答了多少个问题？
+  ✓ web_search {"query":"...","limit":8}
+  ✓ web_fetch {"url":"https://..."}
+Agent · 12.4s · 工具调用 3 次
+...
+◆ 参考来源 · 6 条
+```
+
+`selftest.ts` 不调用大模型，直接跑「多后端检索 → RRF 融合 → 抓前 3 条正文」，用于现场验证爬虫链路（真实输出）：
+
+```
+$ npm run selftest -- "minimax 2026 中期业绩 上市开支"
+◆ 爬虫链路自检 · 检索词: minimax 2026 中期业绩 上市开支
+  后端: baidu,bing,so360
+
+1. 多后端检索 · 3998ms
+   OK baidu      10 条 / 3996ms
+   OK bing       10 条 / 684ms
+   OK so360       6 条 / 2089ms
+
+2. RRF 融合结果 · 8 条
+   1. 文档中心 - MiniMax 开放平台
+      score=0.127 · 命中=bing · platform.minimaxi.com
+
+3. 正文抓取 · 前三名
+   OK platform.minimaxi.com 1350 字 · 3001ms · direct
+   OK 华尔街见闻 870 字 · 1905ms · direct
+   OK minimax.io 1883 字 · 2309ms · direct
+
+汇总 检索 8 条 · 抓取成功 3/3 · 总耗时 8297ms
+```
+
+评测入口（`dsh` 包装）：
+
+```bash
+./dsh --baseurl https://xxx/model/v1 --key <token> prompt "<题目>"
+```
+
+`runner.ts` 会走完整的 MinimalAgent 流程（预检索 → 工具循环 → 作答），把过程写进绝对路径的 trace，并输出：
+
+```
+<hb_result>
+{"answer":"...","outputs":[{"path":"answer.txt","content":"..."}],"trace":"/tmp/hb_trace.jsonl"}
+</hb_result>
+```
+
+## 六、环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DEEPSEEK_API_KEY` | 无 | 本地聊天用 |
+| `HB_BASE_URL` / `HB_API_KEY` | 无 | 评测平台注入，优先于 `.env` |
+| `HB_MODEL` | `deepseek-chat`（本地）/ `deepseek-flash`（平台） | 模型名 |
+| `SEARCH_BACKENDS` | `baidu,bing,so360` | 启用的搜索后端 |
+| `SEARXNG_URL` | 无 | 自建 SearXNG 实例 |
+| `FETCH_PROXY_TEMPLATE` | 无 | 抓取兜底代理，`{}` 为占位符 |
+| `AGENT_BUDGET_MS` | `48000` | 评测链路的时间预算 |
+
+## 七、已知限制与后续计划
+
+- 知乎、百度百科等强反爬站点目前只能拿到搜索摘要，后续计划接无头浏览器或登录 Cookie；
+- 360 的搜索结果链接是跳转链接，抓取时会自动落回真实 URL，但引用里偶尔仍显示跳转地址；
+- 目前默认三个后端：百度（召回最全、最慢）、Bing（最快）、360（补漏），DDG 与 SearXNG 需要可用的网络出口或自建实例；
+- 后续计划：结果页截图、抓取结果落库（SQLite）、按域名限速与 robots 协议检查。

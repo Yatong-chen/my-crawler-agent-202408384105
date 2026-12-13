@@ -6,11 +6,14 @@
     "moduleResolution": "NodeNext",
     "strict": true,
     "noEmit": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
     "esModuleInterop": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["index.ts", "tools/**/*.ts"]
+  "include": ["index.ts", "runner.ts", "selftest.ts", "core/**/*.ts", "tools/**/*.ts"]
 }
