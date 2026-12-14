@@ -79,6 +79,47 @@ export async function requestText(url: string, options: RequestOptions = {}): Pr
   }
 }
 
+/** 二进制响应：PDF、图片等非 HTML 资源用这个入口。 */
+export interface HttpBinaryResult {
+  readonly status: number;
+  readonly finalUrl: string;
+  readonly contentType: string;
+  readonly buffer: ArrayBuffer;
+  readonly bytes: number;
+}
+
+/** 发起一次 GET 请求并返回原始字节，供 PDF 等格式解析。 */
+export async function requestBinary(url: string, options: RequestOptions = {}): Promise<HttpBinaryResult> {
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  options.signal?.addEventListener("abort", abort);
+  const timer = setTimeout(abort, timeoutMs);
+
+  try {
+    const response = await fetch(url, {
+      redirect: "follow",
+      headers: options.headers ?? browserHeaders(
+        options.userAgent === undefined ? {} : { "User-Agent": options.userAgent },
+      ),
+      signal: controller.signal,
+    });
+
+    const buffer = await response.arrayBuffer();
+    const limit = options.maxBytes ?? 8_000_000;
+    return {
+      status: response.status,
+      finalUrl: response.url || url,
+      contentType: (response.headers.get("content-type") ?? "").toLowerCase(),
+      buffer: buffer.byteLength > limit ? buffer.slice(0, limit) : buffer,
+      bytes: buffer.byteLength,
+    };
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", abort);
+  }
+}
+
 /** 依据 Content-Type / <meta charset> 解码，兼容 GBK 系中文站点。 */
 export function decodeBody(buffer: ArrayBuffer, contentType: string): string {
   const bytes = new Uint8Array(buffer);

@@ -7,12 +7,22 @@
  *   3. 去噪：脚本、样式、导航、页脚、评论、分享、相关推荐一律删掉；
  *   4. 正文打分：在 article / main / 常见正文容器里按「字数 + 段落数」选最优块，
  *      都不理想就退回所有 <p> 拼接（对新闻、公众号文章比较稳）；
- *   5. 输出标题、落地 URL、发布时间、正文片段，供模型引用。
+ *   5. PDF（财报、公告、年报）走单独的文本抽取通道；
+ *   6. 输出标题、落地 URL、发布时间、正文片段，供模型引用。
  */
 
 import * as cheerio from "cheerio";
 import type { ToolDefinition } from "../core/types.ts";
-import { browserHeaders, dateFrom, hostOf, normalizeUrl, requestText } from "./http.ts";
+import {
+  browserHeaders,
+  dateFrom,
+  decodeBody,
+  hostOf,
+  normalizeUrl,
+  requestBinary,
+  requestText,
+} from "./http.ts";
+import { extractPdfText } from "./pdf.ts";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_CHARS = 3_000;
@@ -90,13 +100,30 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
     return emptyOutcome(url, "该站点需要登录才能看内容（匿名访问必被拦），请改用搜索结果摘要或换其他来源站点");
   }
 
+  // PDF 走二进制通道 + 文本抽取，否则按 HTML 解析只会得到乱码
+  if (/\.pdf(?:$|[?#])/i.test(url)) {
+    const pdf = await fetchPdf(url, timeoutMs, options);
+    if (pdf !== null) return pdf;
+  }
+
   try {
-    const response = await requestText(url, {
+    let response = await requestBinary(url, {
       timeoutMs,
       signal: options.signal,
       headers: browserHeaders({ Referer: safeOrigin(url) }),
-      maxBytes: 3_000_000,
+      maxBytes: 6_000_000,
     });
+
+    // 有些站点会拒掉“太像浏览器”的指纹头（Sec-Fetch / chrome 版本号），换个朴素 UA 再试一次
+    if (response.status === 403 || response.status === 406 || response.status === 429) {
+      const retry = await requestBinary(url, {
+        timeoutMs,
+        signal: options.signal,
+        headers: { "User-Agent": "Mozilla/5.0", "Accept": "*/*", "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" },
+        maxBytes: 6_000_000,
+      });
+      if (retry.status < 400) response = retry;
+    }
 
     if (response.status >= 400) {
       const hint = response.status === 403 || response.status === 412
@@ -111,7 +138,13 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
       };
     }
 
-    const extracted = extract(response.body, response.finalUrl);
+    // 链接没写 .pdf 但服务器返回的是 PDF（港股公告常见）
+    if (isPdfPayload(response.contentType, response.buffer)) {
+      return await pdfOutcome(url, response.finalUrl, response.status, response.buffer, maxChars);
+    }
+
+    const body = decodeBody(response.buffer, response.contentType);
+    const extracted = extract(body, response.finalUrl);
     if (extracted.text.length < 120) {
       const proxied = await tryProxy(url, options);
       if (proxied !== null) return proxied;
@@ -139,6 +172,86 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
     if (proxied !== null) return proxied;
     return emptyOutcome(url, describe(error));
   }
+}
+
+/** 判断响应体是不是 PDF：看 Content-Type 或文件头 %PDF。 */
+function isPdfPayload(contentType: string, buffer: ArrayBuffer): boolean {
+  if (contentType.includes("pdf")) return true;
+  const head = new Uint8Array(buffer.slice(0, 5));
+  return head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46;
+}
+
+/** 把 PDF 字节转成正文文本。抽取失败返回 ok=false，交给上层继续走 HTML 或代理。 */
+async function pdfOutcome(
+  url: string,
+  finalUrl: string,
+  status: number,
+  buffer: ArrayBuffer,
+  maxChars: number,
+): Promise<FetchOutcome> {
+  try {
+    const { text, pages } = await extractPdfText(buffer, { maxPages: 15, maxChars: 80_000 });
+    if (text.length < 80) {
+      return { ...emptyOutcome(url, `PDF 共 ${pages} 页但没有可提取的文字（可能是扫描件）`), status, finalUrl };
+    }
+    const limit = Math.max(maxChars, 6_000);
+    return {
+      ok: true,
+      url,
+      finalUrl,
+      status,
+      title: pdfTitle(text, finalUrl),
+      siteName: hostOf(finalUrl),
+      publishedAt: dateFrom(text.slice(0, 2_000)),
+      text: truncate(text, limit),
+      chars: text.length,
+      via: "direct",
+    };
+  } catch (error) {
+    return { ...emptyOutcome(url, `PDF 解析失败：${describe(error)}`), status, finalUrl };
+  }
+}
+
+/** 按 URL 直接抓 PDF。失败返回 null，让主流程继续按 HTML 试一次。 */
+async function fetchPdf(
+  url: string,
+  timeoutMs: number,
+  options: FetchOptions,
+): Promise<FetchOutcome | null> {
+  try {
+    const response = await requestBinary(url, {
+      timeoutMs: Math.min(timeoutMs * 2, 15_000),
+      signal: options.signal,
+      headers: browserHeaders({ Referer: safeOrigin(url) }),
+      maxBytes: 8_000_000,
+    });
+    if (response.status >= 400) return null;
+    if (!isPdfPayload(response.contentType, response.buffer)) return null;
+
+    const outcome = await pdfOutcome(
+      url,
+      response.finalUrl,
+      response.status,
+      response.buffer,
+      options.maxChars ?? DEFAULT_MAX_CHARS,
+    );
+    return outcome;
+  } catch {
+    return null;
+  }
+}
+
+/** PDF 没有 <title>，用文件名兜底，文件名也不像话就用正文首行。 */
+function pdfTitle(text: string, finalUrl: string): string {
+  try {
+    const name = decodeURIComponent(new URL(finalUrl).pathname.split("/").pop() ?? "");
+    const cleaned = name.replace(/\.pdf$/i, "").replace(/[_+]+/g, " ").trim();
+    if (cleaned.length >= 4) return cleaned;
+  } catch {
+    // 忽略，走正文首行
+  }
+  const first = text.split(/\n+/).find((line) => line.trim().length >= 4)?.trim() ?? "PDF 文档";
+  return first.slice(0, 80);
 }
 
 /** 可选兜底：配置 FETCH_PROXY_TEMPLATE（如 https://r.jina.ai/{}）后走第三方阅读器。 */
@@ -276,7 +389,7 @@ function describe(error: unknown): string {
 
 export const webFetchTool: ToolDefinition = {
   name: "web_fetch",
-  description: "抓取指定网页并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向），返回标题、时间与正文片段。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。",
+  description: "抓取指定网页或 PDF 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、时间与正文片段。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。",
   parameters: {
     type: "object",
     properties: {

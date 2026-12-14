@@ -17,7 +17,7 @@ import type { LlmClient, LlmToolCall } from "./llm.ts";
 import type { TraceRecorder } from "./trace.ts";
 import type { AgentRunResult, Citation, ToolContext, ToolDefinition, ToolOutcome } from "./types.ts";
 
-const DEFAULT_MAX_STEPS = 4;
+const DEFAULT_MAX_STEPS = 5;
 const DEFAULT_BUDGET_MS = 45_000;
 const MAX_TOOL_RESULT_CHARS = 4_000;
 const MIN_STEP_MS = 4_000;
@@ -26,8 +26,20 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。你必须�
 
 工作方式：
 - 系统已经自动检索过一次，候选来源在【系统预检索结果】里；足够就直接作答，不够再调用 web_search 换关键词、或用 web_fetch 打开具体页面核对。
-- 换关键词要变着法试：中文/英文原名、加引号、加站点名（如 site 域名）、加“名单/公告/官网/百科”。不要重复提交同一个查询。
+- 换关键词要变着法试：中文/英文原名、加引号、加站点名、加“名单/公告/官网/百科/财报/年报”。不要重复提交同一个查询。
 - 数字、日期、人名、机构、编号这类事实一律以材料原文为准，禁止凭记忆编造。
+
+二跳问题（题目问的是“某人/某物的某个属性”，但材料里只先出现这个人/物）：
+- 先检索确定这个实体到底是谁（姓名、机构、作品名），再用这个确定的名字做第二次检索，拿到它的属性（学历、职务、年份、数量）。
+- 不要在第一步的材料里就地猜属性。
+
+公司/财务类问题：
+- 财报、年报、中期业绩、招股书、交易所公告多半是 PDF，直接找到 PDF 链接用 web_fetch 抓，正文里通常有精确金额。
+- 金额类要区分币种和单位（千美元/百万美元/人民币千元），题目问美元就必须换算或取美元口径的那个数。
+
+数值类问题：
+- 同一事实有多个数字时，取来源最具体、日期最接近提问日期、且给出精确值的那个；不要四舍五入成“约 X 万”。
+- 报告期、截止日期、统计口径要对得上，别把别的年份/别的指标的数字拿来顶替。
 
 最终答案格式（非常重要，判分只看这一行）：
 - 只输出答案本身：一个数字、日期、名称或短语，最多 30 个字。
@@ -363,6 +375,9 @@ export function toTerseAnswer(raw: string): string {
     .replace(/\[\d+\]/g, "")
     .replace(/^[ \t]*[>#\-\*•]+[ \t]*/gm, "")
     .replace(/^(最终答案|答案|答|结论)[:：]\s*/i, "")
+    // 判分要精确值，"约 5.6 万"这类模糊前缀先去掉
+    .replace(/^(约|大约|约为|大概是|接近|超过|多于|不到|近)\s*/, "")
+    .replace(/(左右|上下|余)$/, "")
     .trim();
 
   const firstLine = text.split(/\n+/).find((line) => line.trim().length > 0)?.trim() ?? "";
@@ -401,29 +416,46 @@ const BLOCKED_HOSTS: readonly RegExp[] = [
 
 /** 从检索结果里挑出值得抓取的页面：先按与题目的相关度排序，再跳过跳转链接和反爬站点，同域名只取一条。 */
 function pickFetchTargets(citations: readonly Citation[], count: number, query = ""): string[] {
-  const picked: string[] = [];
-  const hosts = new Set<string>();
   const tokens = queryTokens(query);
-
   const ranked = [...citations]
     .map((item, index) => ({ item, index, score: relevance(item, tokens) }))
     .sort((a, b) => (b.score - a.score) || (a.index - b.index));
 
-  for (const { item } of ranked) {
+  // 优先抓“摘要里就命中题目关键词”的页面；一条都没命中时才退回全量按原顺序挑
+  const strong = ranked.filter((row) => row.score >= 2);
+  const pool = strong.length > 0 ? strong : ranked;
+
+  const picked: string[] = [];
+  const hosts = new Set<string>();
+
+  for (const { item } of pool) {
     if (picked.length >= count) break;
     if (/(so\.com\/link|bing\.com\/ck|duckduckgo\.com\/l)/.test(item.url)) continue;
 
     let host = "";
+    let path = "/";
     try {
-      host = new URL(item.url).hostname.replace(/^www\./, "");
+      const parsed = new URL(item.url);
+      host = parsed.hostname.replace(/^www\./, "");
+      path = parsed.pathname;
     } catch {
       continue;
     }
     if (host.length === 0 || hosts.has(host)) continue;
     if (BLOCKED_HOSTS.some((pattern) => pattern.test(host))) continue;
+    // 站点首页几乎没有答案，除非只够它一个
+    if (path === "/" && pool.length > count) continue;
 
     hosts.add(host);
     picked.push(item.url);
+  }
+
+  // 兜底：一条都没挑中也要抓一个，保证 web_fetch 链路在本轮被真实执行（失败也会返回可读原因）
+  if (picked.length === 0) {
+    const fallback = citations.find(
+      (item) => !/(so\.com\/link|bing\.com\/ck|duckduckgo\.com\/l)/.test(item.url),
+    );
+    if (fallback !== undefined) picked.push(fallback.url);
   }
 
   return picked;
