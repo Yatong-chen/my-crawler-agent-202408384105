@@ -37,14 +37,15 @@
 | --- | --- |
 | `core/agent.ts` | 最小 Agent：工具注册表 + `tool_calls` 循环 + 时间预算 + 兜底作答，约 200 行 |
 | `core/llm.ts` | Chat Completions 客户端，支持 `tools` / `tool_choice`，带超时与一次重试 |
-| `core/trace.ts` | 运行轨迹记录，输出 `seq / turn / time / role / content` 的 JSONL |
+| `core/trace.ts` | 运行轨迹记录，按平台校验规则输出 JSONL（`seq / turn / time / role`，工具记录带 `name / arguments / result`） |
 | `core/log.ts` | 统一日志出口，CLI 走 stdout，评测走 stderr，避免污染结果块 |
 | `tools/web-search.ts` | 多后端并行检索 + RRF 融合 + 缓存 + 后端状态报告 |
 | `tools/web-fetch.ts` | 抓取网页、编码嗅探、去噪、正文容器打分、截断 |
 | `tools/http.ts` | 请求公共层：浏览器 headers、重定向、GBK 解码、URL 规范化 |
 | `index.ts` | 命令行聊天：`/help` `/clear` `/exit`，打印工具调用与来源 |
-| `runner.ts` | 评测入口：`--baseurl / --key / prompt`，产出 `answer.txt` + trace + `<hb_result>` |
+| `runner.ts` | 评测入口：`--baseurl / --key / prompt`，产出 `answer.txt` + `agent_trace.jsonl` + `<hb_result>` |
 | `selftest.ts` | 爬虫链路自检，不调用大模型，现场演示用 |
+| `scripts/check_trace.mjs` | 本地模拟平台校验轨迹文件，提交前自测 |
 
 ## 三、web-search：多后端融合
 
@@ -136,13 +137,15 @@ $ npm run selftest -- "minimax 2026 中期业绩 上市开支"
 ./dsh --baseurl https://xxx/model/v1 --key <token> prompt "<题目>"
 ```
 
-`runner.ts` 会走完整的 MinimalAgent 流程（预检索 → 工具循环 → 作答），把过程写进绝对路径的 trace，并输出：
+`runner.ts` 会走完整的 MinimalAgent 流程（预检索 → 工具循环 → 作答），把过程写进启动目录下的 `agent_trace.jsonl`（绝对路径，`HB_TRACE_PATH` 可覆盖），并输出：
 
 ```
 <hb_result>
-{"answer":"...","outputs":[{"path":"answer.txt","content":"..."}],"trace":"/tmp/hb_trace.jsonl"}
+{"answer":"...","outputs":[{"path":"answer.txt","content":"最终答案，共 768 字"}],"trace":"/root/my-crawler-agent/agent_trace.jsonl"}
 </hb_result>
 ```
+
+提交前可以先用 `node scripts/check_trace.mjs agent_trace.jsonl` 按平台规则自查：seq 是否从 0 连续、role 是否合法、tool 记录是否只带 `name/arguments/result`、有没有空行或多余字段。
 
 ## 六、环境变量
 

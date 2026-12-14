@@ -84,11 +84,20 @@ export class MinimalAgent {
     let toolCalls = 0;
     let steps = 0;
     let answer = "";
+    let tracedAnswer = "";
 
+    const recordAssistant = (text: string): void => {
+      tracedAnswer = text;
+      this.trace?.assistant(text);
+    };
+
+    const systemPrompt = options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
     const conversation: Record<string, unknown>[] = [
-      { role: "system", content: options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT },
+      { role: "system", content: systemPrompt },
     ];
+    this.trace?.system(systemPrompt);
     this.trace?.user(query);
+    this.trace?.beginTurn(1);
 
     // ---- 预检索：保证爬虫链路一定被执行 ----
     if (options.prefetch !== false) {
@@ -150,6 +159,7 @@ export class MinimalAgent {
         break;
       }
       steps += 1;
+      this.trace?.beginTurn(steps);
 
       let reply;
       try {
@@ -161,7 +171,8 @@ export class MinimalAgent {
         notes.push(`第 ${steps} 轮模型调用失败：${describe(error)}`);
         break;
       }
-      this.trace?.assistant(reply.content, reply.toolCalls);
+      this.trace?.assistant(reply.content ?? "");
+      if ((reply.content ?? "").length > 0) tracedAnswer = reply.content;
 
       if (reply.toolCalls.length === 0) {
         answer = reply.content;
@@ -198,7 +209,7 @@ export class MinimalAgent {
             { timeoutMs: Math.min(remaining - 500, 25_000) },
           );
           answer = reply.content;
-          this.trace?.assistant(answer);
+          recordAssistant(answer);
         } catch (error) {
           notes.push(`兜底作答失败：${describe(error)}`);
         }
@@ -208,18 +219,11 @@ export class MinimalAgent {
     if (answer.trim().length === 0) {
       answer = this.fallbackAnswer(citations, notes);
       notes.push("使用本地兜底答案");
+      if (tracedAnswer !== answer) recordAssistant(answer);
     }
 
     const elapsedMs = Date.now() - startedAt;
     const unique = dedupeCitations(citations);
-    this.trace?.note("run_summary", {
-      steps,
-      toolCalls,
-      elapsedMs,
-      citations: unique.length,
-      notes,
-    });
-
     return { answer: answer.trim(), citations: unique, steps, toolCalls, elapsedMs, notes };
   }
 
@@ -319,6 +323,7 @@ const BLOCKED_HOSTS: readonly RegExp[] = [
   /(^|\.)v\.youku\.com$/,
   /(^|\.)m\.iqiyi\.com$/,
   /(^|\.)image\.baidu\.com$/,
+  /(^|\.)image\.so\.com$/,
   // 文库/问答聚合页，正文靠 JS 拼装
   /(^|\.)wenku\.so\.com$/,
   /(^|\.)wenku\.baidu\.com$/,

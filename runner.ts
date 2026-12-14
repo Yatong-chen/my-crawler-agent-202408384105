@@ -66,7 +66,7 @@ function parseArgs(argv: string[]): RunnerArgs {
 
 const args = parseArgs(process.argv.slice(2));
 const budgetMs = clamp(Number(process.env.AGENT_BUDGET_MS ?? 48_000), 10_000, 110_000);
-const tracePath = path.resolve(process.env.HB_TRACE_PATH ?? "/tmp/hb_trace.jsonl");
+const tracePath = path.resolve(process.env.HB_TRACE_PATH ?? "agent_trace.jsonl");
 const trace = new TraceRecorder(tracePath);
 const answerPath = path.resolve("answer.txt");
 
@@ -78,9 +78,13 @@ function finalize(answer: string): void {
   if (finished) return;
   finished = true;
 
-  const text = answer.trim().length > 0 ? answer.trim() : "本次运行未生成答案。";
+  const text = answer.trim().length > 0 ? answer.trim() : "未检索到可靠来源，暂无法给出结论。";
+
+  // 产物：写失败就不提交，避免平台读到不可读的文件
+  const outputs: { path: string; content: string }[] = [];
   try {
     fs.writeFileSync(answerPath, text, "utf-8");
+    outputs.push({ path: "answer.txt", content: `最终答案，共 ${text.length} 字` });
   } catch (error) {
     log(`[runner] 写 answer.txt 失败: ${String(error)}`);
   }
@@ -92,11 +96,7 @@ function finalize(answer: string): void {
     log(`[runner] 写 trace 失败: ${String(error)}`);
   }
 
-  const payload = {
-    answer: text,
-    outputs: [{ path: "answer.txt", content: text.slice(0, 500) }],
-    trace: written,
-  };
+  const payload = { answer: text, outputs, trace: written };
 
   process.stdout.write(`<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`);
   process.exit(0);
@@ -104,31 +104,20 @@ function finalize(answer: string): void {
 
 const watchdog = setTimeout(() => {
   log("[runner] 触发硬超时看门狗");
-  trace.note("runner_watchdog", { budgetMs });
   finalize(currentAnswer.length > 0 ? currentAnswer : "本次运行超出时间预算，未能生成完整答案。");
 }, budgetMs + 6_000);
 watchdog.unref();
 
 async function main(): Promise<void> {
   if (args.prompt.trim().length === 0) {
-    trace.note("runner_error", { message: "缺少题目" });
     finalize("缺少题目：请用 `prompt <问题>` 传入。");
     return;
   }
 
   const config = resolveLlmConfig({ baseUrl: args.baseUrl, apiKey: args.apiKey, model: args.model });
-  trace.note("runner_start", {
-    model: config.model,
-    baseUrl: config.baseUrl,
-    budgetMs,
-    node: process.version,
-    backends: process.env.SEARCH_BACKENDS ?? "baidu,bing,so360",
-  });
-
   log(`[runner] model=${config.model} budget=${budgetMs}ms`);
 
   if (!config.apiKey) {
-    trace.note("runner_error", { message: "缺少 API Key" });
     finalize("缺少 API Key：请通过 --key 或 DEEPSEEK_API_KEY 提供。");
     return;
   }
@@ -144,18 +133,10 @@ async function main(): Promise<void> {
       prefetchLimit: 8,
     });
     currentAnswer = result.answer;
-    trace.note("runner_done", {
-      elapsedMs: result.elapsedMs,
-      steps: result.steps,
-      toolCalls: result.toolCalls,
-      citations: result.citations.length,
-      notes: result.notes,
-    });
     log(`[runner] 完成 ${result.elapsedMs}ms · 模型轮次 ${result.steps} · 工具 ${result.toolCalls} 次 · 来源 ${result.citations.length} 条`);
     finalize(result.answer);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    trace.note("runner_error", { message });
+    const message = redact(error instanceof Error ? error.message : String(error));
 
     // 兜底：至少给一个直答，避免整题空答案。
     let answer = `运行失败：${message}`;
@@ -178,6 +159,17 @@ async function main(): Promise<void> {
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.min(Math.max(Math.trunc(value), min), max);
+}
+
+/** 错误信息里可能带上凭据或一长串 HTML，统一脱敏 + 截断后再写日志/答案。 */
+function redact(text: string): string {
+  let out = text.replace(/\s+/g, " ").trim();
+  for (const secret of [args.apiKey, process.env.HB_API_KEY, process.env.DEEPSEEK_API_KEY]) {
+    if (typeof secret === "string" && secret.trim().length >= 6) {
+      out = out.split(secret.trim()).join("***");
+    }
+  }
+  return out.length > 300 ? `${out.slice(0, 300)}…` : out;
 }
 
 await main();

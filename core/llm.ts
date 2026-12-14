@@ -21,7 +21,12 @@ const DEFAULT_BASE_URL = "https://api.deepseek.com";
 /** 解析配置：显式参数 > 判题平台注入的环境变量 > .env。 */
 export function resolveLlmConfig(override: Partial<LlmConfig> = {}): LlmConfig {
   const baseUrl = clean(override.baseUrl ?? process.env.HB_BASE_URL ?? DEFAULT_BASE_URL);
-  const apiKey = clean(override.apiKey ?? process.env.HB_API_KEY ?? process.env.DEEPSEEK_API_KEY ?? "");
+  // 评测网关必须用平台下发的临时凭据；只有直连 DeepSeek 时才回落到 .env 里的本地 Key，
+  // 避免把本地 Key 误发给第三方网关，也避免评测时走成“第三方大模型请求”。
+  const explicitKey = clean(override.apiKey ?? process.env.HB_API_KEY ?? "");
+  const apiKey = explicitKey.length > 0
+    ? explicitKey
+    : (isDeepSeekDirect(baseUrl) ? clean(process.env.DEEPSEEK_API_KEY ?? "") : "");
   // 直连 DeepSeek 官方走 deepseek-chat；走评测网关（非 deepseek.com）时用网关默认的 deepseek-flash。
   const platformDefault = isDeepSeekDirect(baseUrl) ? "deepseek-chat" : "deepseek-flash";
   const model = clean(override.model ?? process.env.HB_MODEL ?? process.env.DEEPSEEK_MODEL ?? platformDefault);

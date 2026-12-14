@@ -9,6 +9,8 @@ dist/
 
 # 运行产物
 answer.txt
+agent_trace.jsonl
+*.jsonl
 /tmp/
 .trace/
 
