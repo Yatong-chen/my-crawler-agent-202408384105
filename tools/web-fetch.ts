@@ -35,6 +35,27 @@ const CANDIDATE_SELECTORS = [
 
 const BOILERPLATE = /^(责任编辑|来源[:：]|编辑[:：]|作者[:：]|版权声明|免责声明|上一篇|下一篇|相关阅读|相关推荐|扫码|关注我们|返回顶部|分享到|原标题)/;
 
+/**
+ * 已知登录墙/强反爬站点：直接抓只会拿到 403 或空壳，
+ * 提前失败并提示换来源，别把时间预算耗在必然失败的一次请求上。
+ */
+const LOGIN_WALL_HOSTS: readonly RegExp[] = [
+  /(^|\.)zhihu\.com$/, /(^|\.)zhuanlan\.zhihu\.com$/,
+  /(^|\.)baike\.baidu\.com$/, /(^|\.)zhidao\.baidu\.com$/,
+  /(^|\.)weibo\.(com|cn)$/, /(^|\.)xiaohongshu\.com$/,
+  /(^|\.)douban\.com$/, /(^|\.)wenku\.baidu\.com$/,
+  /(^|\.)wenku\.so\.com$/,
+];
+
+function isLoginWall(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, "");
+    return LOGIN_WALL_HOSTS.some((pattern) => pattern.test(host));
+  } catch {
+    return false;
+  }
+}
+
 export interface FetchOutcome {
   readonly ok: boolean;
   readonly url: string;
@@ -63,6 +84,10 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
 
   if (url === null) {
     return emptyOutcome(rawUrl, "URL 不合法，只支持 http/https");
+  }
+
+  if (isLoginWall(url)) {
+    return emptyOutcome(url, "该站点需要登录才能看内容（匿名访问必被拦），请改用搜索结果摘要或换其他来源站点");
   }
 
   try {

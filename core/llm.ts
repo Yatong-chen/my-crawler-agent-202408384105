@@ -61,6 +61,8 @@ export interface LlmToolCall {
 
 export interface LlmReply {
   readonly content: string;
+  /** 推理模型（如 deepseek-reasoner）的思考内容，正文为空时兜底用。 */
+  readonly reasoning: string;
   readonly toolCalls: readonly LlmToolCall[];
   readonly finishReason: string | null;
 }
@@ -81,6 +83,8 @@ interface RawToolCall {
 interface RawChoice {
   readonly message?: {
     readonly content?: string | null;
+    /** 推理模型把思考放在这里，正文可能为空。 */
+    readonly reasoning_content?: string | null;
     readonly tool_calls?: readonly RawToolCall[];
   };
   readonly finish_reason?: string | null;
@@ -197,6 +201,7 @@ export class LlmClient {
 
       return {
         content: (message?.content ?? "").trim(),
+        reasoning: (message?.reasoning_content ?? "").trim(),
         toolCalls,
         finishReason: choice?.finish_reason ?? null,
       };

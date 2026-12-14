@@ -36,6 +36,10 @@ export function browserHeaders(extra: Readonly<Record<string, string>> = {}): Re
     "Sec-Fetch-Site": "none",
     "Sec-Fetch-User": "?1",
     "Upgrade-Insecure-Requests": "1",
+    // 部分站点（unesco 等）会校验浏览器指纹头
+    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
     ...extra,
   };
 }

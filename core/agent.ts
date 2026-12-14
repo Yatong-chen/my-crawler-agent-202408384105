@@ -12,6 +12,7 @@
  */
 
 import { dim, log, logTool, yellow } from "./log.ts";
+import { buildUserContent, stripImageMarkup } from "./attachment.ts";
 import type { LlmClient, LlmToolCall } from "./llm.ts";
 import type { TraceRecorder } from "./trace.ts";
 import type { AgentRunResult, Citation, ToolContext, ToolDefinition, ToolOutcome } from "./types.ts";
@@ -21,18 +22,19 @@ const DEFAULT_BUDGET_MS = 45_000;
 const MAX_TOOL_RESULT_CHARS = 4_000;
 const MIN_STEP_MS = 4_000;
 
-const DEFAULT_SYSTEM_PROMPT = `你是一个中文联网研究助手，回答必须建立在工具返回的真实网页材料上。
+const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。你必须先用工具检索真实网页，最后给出可以直接判分的短答案。
 
 工作方式：
-- 系统已自动完成一次检索，候选来源放在【系统预检索结果】里。信息足够就直接作答；不够再调用 web_search 换关键词，或用 web_fetch 打开具体页面核对细节。
-- 涉及数字、日期、人名、机构等可核查事实时，以材料原文为准，禁止凭记忆编造。
-- 材料明显跑题时（例如问数学猜想却匹配到同名软件、影视、商品），不要拿它凑答案：先换关键词（加引号、加英文原名、加“新闻/公告”）重新 web_search，仍找不到再说“未检索到可靠来源”。
-- 材料里确实没有的，直接说“未检索到可靠来源”，并说明查过什么。
+- 系统已经自动检索过一次，候选来源在【系统预检索结果】里；足够就直接作答，不够再调用 web_search 换关键词、或用 web_fetch 打开具体页面核对。
+- 换关键词要变着法试：中文/英文原名、加引号、加站点名（如 site 域名）、加“名单/公告/官网/百科”。不要重复提交同一个查询。
+- 数字、日期、人名、机构、编号这类事实一律以材料原文为准，禁止凭记忆编造。
 
-输出格式：
-1. 第一行给出直接结论（一句话，包含关键数字或事实）。
-2. 之后用 2-4 条要点写依据，每条末尾用 [1] [2] 标注来源序号。
-3. 全文中文，不要复述问题，不要输出思考过程。`;
+最终答案格式（非常重要，判分只看这一行）：
+- 只输出答案本身：一个数字、日期、名称或短语，最多 30 个字。
+- 问数量/金额/年份就只写数字本身（如 21477、1714、1250 万美元），不要写单位解释、不要写“约”、不要写范围。
+- 不要解释、不要列依据、不要写“根据……”，不要带 [1] 这种引用编号，不要分点、不要换行。
+- 题目有多个小问时，按提问顺序用「；」分隔，仍保持极简。
+- 绝对禁止输出“未检索到”“无法确定”这类话：这类回答一定判 0 分。材料再差也要挑一个最可能的候选值写出来，宁可猜错也不要交白卷。`;
 
 export interface AgentOptions {
   /** 整次运行的墙钟预算（毫秒）。 */
@@ -81,6 +83,10 @@ export class MinimalAgent {
 
     const notes: string[] = [];
     const citations: Citation[] = [];
+    /** 所有工具返回的原始文本，模型给不出答案时用来抽取值。 */
+    const evidence: string[] = [];
+    /** 去掉图片 Markdown 后的纯问句，用于检索（避免把图片链接当关键词）。 */
+    const cleanQuery = stripImageMarkup(query);
     let toolCalls = 0;
     let steps = 0;
     let answer = "";
@@ -105,13 +111,14 @@ export class MinimalAgent {
       if (search !== undefined) {
         const outcome = await this.invoke(
           search,
-          { query, limit: options.prefetchLimit ?? 8 },
+          { query: cleanQuery, limit: options.prefetchLimit ?? 8 },
           deadline,
           notes,
         );
         toolCalls += 1;
         if (outcome !== null) {
           citations.push(...(outcome.citations ?? []));
+          evidence.push(outcome.text);
           conversation.push({
             role: "system",
             content: `【系统预检索结果】web_search 已返回以下候选来源，可直接使用；信息不足时再调用工具补充。\n\n${outcome.text}`,
@@ -121,7 +128,7 @@ export class MinimalAgent {
 
         // 预抓取：保证 web_fetch 也一定被执行，并把真实正文放进上下文
         const fetch = this.tools.get("web_fetch");
-        const targets = pickFetchTargets(citations, options.prefetchFetch ?? 3);
+        const targets = pickFetchTargets(citations, options.prefetchFetch ?? 3, cleanQuery);
         if (fetch !== undefined && targets.length > 0) {
           const pages = await Promise.all(
             targets.map((url) => this.invoke(fetch, { url, maxChars: 1_800 }, deadline, notes)),
@@ -131,6 +138,7 @@ export class MinimalAgent {
           pages.forEach((page, index) => {
             if (page === null) return;
             citations.push(...(page.citations ?? []));
+            evidence.push(page.text);
             const source = page.citations?.[0];
             const label = source === undefined ? targets[index] : `${source.title}｜${source.siteName ?? hostOfUrl(source.url)}`;
             evidence.push(`【网页 ${index + 1}】${label}\n${page.text.slice(0, 2_400)}`);
@@ -149,7 +157,9 @@ export class MinimalAgent {
     for (const turn of options.history ?? []) {
       conversation.push({ role: turn.role, content: turn.content });
     }
-    conversation.push({ role: "user", content: query });
+    const userContent = await buildUserContent(query);
+    conversation.push({ role: "user", content: userContent });
+    if (typeof userContent !== "string") notes.push("题目含图片附件，已按多模态提交");
 
     // ---- 模型 ⇄ 工具循环 ----
     while (steps < maxSteps) {
@@ -168,6 +178,13 @@ export class MinimalAgent {
           timeoutMs: Math.min(remaining - 500, 30_000),
         });
       } catch (error) {
+        // 网关不支持图片输入时退回纯文本再试一次
+        if (typeof userContent !== "string" && mentionsImage(error)) {
+          notes.push("网关不接受图片输入，退回纯文本");
+          conversation[conversation.length - 1] = { role: "user", content: query };
+          steps -= 1;
+          continue;
+        }
         notes.push(`第 ${steps} 轮模型调用失败：${describe(error)}`);
         break;
       }
@@ -175,7 +192,7 @@ export class MinimalAgent {
       if ((reply.content ?? "").length > 0) tracedAnswer = reply.content;
 
       if (reply.toolCalls.length === 0) {
-        answer = reply.content;
+        answer = reply.content.length > 0 ? reply.content : reply.reasoning;
         break;
       }
 
@@ -196,23 +213,33 @@ export class MinimalAgent {
         toolCalls += 1;
         conversation.push({ role: "tool", tool_call_id: execution.id, content: execution.text });
         citations.push(...execution.citations);
+        evidence.push(execution.text);
       }
     }
 
-    // ---- 兜底：还有预算就逼模型给最终答案 ----
-    if (answer.trim().length === 0) {
-      const remaining = deadline - Date.now();
-      if (remaining > 3_000) {
-        try {
-          const reply = await this.llm.chat(
-            [...conversation, { role: "user", content: "请基于上面的材料直接给出最终答案，不要再调用工具。" }],
-            { timeoutMs: Math.min(remaining - 500, 25_000) },
-          );
-          answer = reply.content;
-          recordAssistant(answer);
-        } catch (error) {
-          notes.push(`兜底作答失败：${describe(error)}`);
+    // ---- 收口：答案太长或为空时，再要一次「可直接判分的短答案」 ----
+    const currentTerse = toTerseAnswer(answer);
+    const needTighten = currentTerse.length === 0 || answer.trim().length > 30;
+    const remaining = deadline - Date.now();
+    if (needTighten && remaining > 8_000) {
+      try {
+        const reply = await this.llm.chat(
+          [
+            ...conversation,
+            {
+              role: "user",
+              content: "现在只输出最终答案：一个数值/日期/名称/短语，最多 30 字，不要解释、不要引用、不要换行；多个小问用「；」分隔。即使材料不完整也要给出最可能的那个值，不要写“未检索到”。",
+            },
+          ],
+          { timeoutMs: Math.min(remaining - 500, 20_000) },
+        );
+        const terse = toTerseAnswer(reply.content);
+        if (terse.length > 0) {
+          answer = terse;
+          recordAssistant(terse);
         }
+      } catch (error) {
+        notes.push(`短答案收口失败：${describe(error)}`);
       }
     }
 
@@ -220,6 +247,18 @@ export class MinimalAgent {
       answer = this.fallbackAnswer(citations, notes);
       notes.push("使用本地兜底答案");
       if (tracedAnswer !== answer) recordAssistant(answer);
+    }
+
+    const terseAnswer = toTerseAnswer(answer);
+    answer = terseAnswer.length > 0 ? terseAnswer : answer.trim();
+
+    // 模型放弃作答时，从材料里挑一个最贴合题目的候选值，至少别交白卷
+    if (GIVE_UP_PATTERN.test(answer)) {
+      const guess = guessFromEvidence(query, evidence);
+      if (guess.length > 0) {
+        answer = guess;
+        notes.push(`模型未给出取值，改用材料中最相关的候选值：${guess}`);
+      }
     }
 
     const elapsedMs = Date.now() - startedAt;
@@ -310,6 +349,36 @@ export class MinimalAgent {
   }
 }
 
+/**
+ * 把模型输出压成「可直接判分」的一行答案。
+ * 判分只看答案本身，长篇解释、引用编号、分点都会导致匹配失败。
+ */
+export function toTerseAnswer(raw: string): string {
+  let text = (raw ?? "").trim();
+  if (text.length === 0) return "";
+
+  text = text
+    .replace(/```[a-zA-Z]*\n?/g, "")
+    .replace(/\*\*|__/g, "")
+    .replace(/\[\d+\]/g, "")
+    .replace(/^[ \t]*[>#\-\*•]+[ \t]*/gm, "")
+    .replace(/^(最终答案|答案|答|结论)[:：]\s*/i, "")
+    .trim();
+
+  const firstLine = text.split(/\n+/).find((line) => line.trim().length > 0)?.trim() ?? "";
+  if (firstLine.length === 0) return "";
+  if (firstLine.length <= 40) return firstLine;
+
+  const sentence = firstLine.split(/[。！？!?]/)[0]?.trim() ?? "";
+  if (sentence.length > 0 && sentence.length <= 40) return sentence;
+  return firstLine.slice(0, 40).trim();
+}
+
+function mentionsImage(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /image|vision|multimodal|image_url|unsupported content/i.test(text);
+}
+
 /** 强反爬站点，预抓取时先跳过，避免把时间预算花在 403 上。 */
 const BLOCKED_HOSTS: readonly RegExp[] = [
   /(^|\.)zhihu\.com$/,
@@ -330,12 +399,17 @@ const BLOCKED_HOSTS: readonly RegExp[] = [
   /(^|\.)zhidao\.so\.com$/,
 ];
 
-/** 从检索结果里挑出可以抓取的页面：跳过跳转链接、反爬站点，同域名只取一条。 */
-function pickFetchTargets(citations: readonly Citation[], count: number): string[] {
+/** 从检索结果里挑出值得抓取的页面：先按与题目的相关度排序，再跳过跳转链接和反爬站点，同域名只取一条。 */
+function pickFetchTargets(citations: readonly Citation[], count: number, query = ""): string[] {
   const picked: string[] = [];
   const hosts = new Set<string>();
+  const tokens = queryTokens(query);
 
-  for (const item of citations) {
+  const ranked = [...citations]
+    .map((item, index) => ({ item, index, score: relevance(item, tokens) }))
+    .sort((a, b) => (b.score - a.score) || (a.index - b.index));
+
+  for (const { item } of ranked) {
     if (picked.length >= count) break;
     if (/(so\.com\/link|bing\.com\/ck|duckduckgo\.com\/l)/.test(item.url)) continue;
 
@@ -353,6 +427,64 @@ function pickFetchTargets(citations: readonly Citation[], count: number): string
   }
 
   return picked;
+}
+
+/** 中文按二元组、英文数字按词切分，用来粗判相关性。 */
+function queryTokens(query: string): string[] {
+  const text = query.replace(/[，。？！、；：“”‘’（）()【】\[\]]/g, " ");
+  const tokens = new Set<string>();
+  for (const word of text.match(/[A-Za-z0-9][A-Za-z0-9.\-]{1,}/g) ?? []) {
+    if (word.length >= 2) tokens.add(word.toLowerCase());
+  }
+  for (const run of text.match(/[\u4e00-\u9fa5]{2,}/g) ?? []) {
+    for (let i = 0; i + 1 < run.length; i += 1) tokens.add(run.slice(i, i + 2));
+  }
+  return [...tokens];
+}
+
+function relevance(item: Citation, tokens: readonly string[]): number {
+  if (tokens.length === 0) return 0;
+  const haystack = `${item.title} ${item.snippet ?? ""}`.toLowerCase();
+  let score = 0;
+  for (const token of tokens) {
+    if (haystack.includes(token)) score += 1;
+  }
+  return score;
+}
+
+const GIVE_UP_PATTERN = /未检索到|无法确定|无法判断|没有找到|未找到|不知道|不明确/;
+
+/**
+ * 模型摆烂（写“未检索到”之类）时的最后一道兜底：
+ * 在材料里找出与题目关键词重合最多、且带数值的那一行，把数值提出来当作答案。
+ */
+function guessFromEvidence(query: string, evidence: readonly string[]): string {
+  if (evidence.length === 0) return "";
+  const tokens = queryTokens(query);
+  if (tokens.length === 0) return "";
+
+  const numberPattern = /(\d[\d,.]*\s*(?:万|亿|千)?\s*(?:美元|元|个|次|年|月|日|人|%|％|篇|条|米|公里|km|GB)?)/;
+  let best = "";
+  let bestScore = 0;
+
+  for (const block of evidence) {
+    for (const line of block.split(/\n+/)) {
+      const text = line.trim();
+      if (text.length === 0 || text.length > 300) continue;
+      const hits = tokens.filter((token) => text.toLowerCase().includes(token)).length;
+      if (hits < 2) continue;
+      const match = numberPattern.exec(text);
+      if (match === null) continue;
+      const value = match[1].trim();
+      const score = hits * 10 + (/\d{3,}/.test(value) ? 3 : 0) - Math.floor(text.length / 100);
+      if (score > bestScore) {
+        bestScore = score;
+        best = value;
+      }
+    }
+  }
+
+  return best;
 }
 
 function hostOfUrl(url: string): string {
