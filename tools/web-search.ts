@@ -16,6 +16,7 @@ import * as cheerio from "cheerio";
 import { dim, log } from "../core/log.ts";
 import type { Citation, SearchHit, ToolDefinition } from "../core/types.ts";
 import { browserHeaders, dateFrom, hostOf, normalizeUrl, requestText } from "./http.ts";
+import { firecrawlSearch, hasFirecrawl } from "./firecrawl.ts";
 
 const SEARCH_TIMEOUT_MS = 9_000;
 const RRF_K = 10;
@@ -598,6 +599,30 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
       count: (previous?.count ?? 0) + item.hits.length,
       ms: Math.max(previous?.ms ?? 0, item.ms),
       error: item.error ?? previous?.error,
+    });
+  }
+
+  // 本地后端全挂（风控、断网）时，用 Firecrawl 的搜索接口补一轮，保证检索链路不空转
+  const allFailed = [...reports.values()].every((item) => !item.ok);
+  if (allFailed && hasFirecrawl()) {
+    const startedAt = Date.now();
+    const fallback = await firecrawlSearch(query, Math.max(limit, 8), timeoutMs);
+    contributions.push({
+      backend: "firecrawl",
+      weight: 1,
+      hits: fallback.hits.map((hit) => ({
+        title: hit.title,
+        url: hit.url,
+        siteName: hostOf(hit.url),
+        snippet: hit.snippet.length > 0 ? hit.snippet : null,
+        publishedAt: dateFrom(`${hit.title} ${hit.snippet}`),
+      })),
+    });
+    reports.set("firecrawl", {
+      ok: fallback.ok,
+      count: fallback.hits.length,
+      ms: Date.now() - startedAt,
+      error: fallback.error,
     });
   }
 

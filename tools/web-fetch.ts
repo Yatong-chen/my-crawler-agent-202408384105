@@ -23,6 +23,7 @@ import {
   requestText,
 } from "./http.ts";
 import { extractPdfText } from "./pdf.ts";
+import { firecrawlScrape, hasFirecrawl, markdownToText } from "./firecrawl.ts";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_CHARS = 3_000;
@@ -76,7 +77,7 @@ export interface FetchOutcome {
   readonly publishedAt: string | null;
   readonly text: string;
   readonly chars: number;
-  readonly via: "direct" | "proxy" | "none";
+  readonly via: "direct" | "firecrawl" | "proxy" | "none";
   readonly error?: string;
 }
 
@@ -97,6 +98,9 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
   }
 
   if (isLoginWall(url)) {
+    // 登录墙站点也先让 Firecrawl 试一次（它带渲染与住宅出口，偶尔能拿到公开可见部分）
+    const rescued = await rescue(url, maxChars, options);
+    if (rescued !== null) return rescued;
     return emptyOutcome(url, "该站点需要登录才能看内容（匿名访问必被拦），请改用搜索结果摘要或换其他来源站点");
   }
 
@@ -129,8 +133,8 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
       const hint = response.status === 403 || response.status === 412
         ? "站点拒绝非浏览器请求（可能需要登录 Cookie 或 JS 渲染）"
         : `HTTP ${response.status}`;
-      const proxied = await tryProxy(url, options);
-      if (proxied !== null) return proxied;
+      const rescued = await rescue(url, maxChars, options);
+      if (rescued !== null) return rescued;
       return {
         ...emptyOutcome(url, hint),
         status: response.status,
@@ -146,8 +150,8 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
     const body = decodeBody(response.buffer, response.contentType);
     const extracted = extract(body, response.finalUrl);
     if (extracted.text.length < 120) {
-      const proxied = await tryProxy(url, options);
-      if (proxied !== null) return proxied;
+      const rescued = await rescue(url, maxChars, options);
+      if (rescued !== null) return rescued;
       return {
         ...emptyOutcome(url, "正文过短，可能是 JS 渲染页或反爬拦截页"),
         status: response.status,
@@ -168,10 +172,45 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
       via: "direct",
     };
   } catch (error) {
-    const proxied = await tryProxy(url, options);
-    if (proxied !== null) return proxied;
+    const rescued = await rescue(url, maxChars, options);
+    if (rescued !== null) return rescued;
     return emptyOutcome(url, describe(error));
   }
+}
+
+/**
+ * 抓取救援：原生请求拿不到正文时的两级兜底。
+ *   1. Firecrawl 渲染（对付 403 / JS 空壳最有效，需要 FIRECRAWL_API_KEY）
+ *   2. 可选的第三方阅读器（FETCH_PROXY_TEMPLATE）
+ * 都没配/都失败返回 null，由调用方给出可读失败原因。
+ */
+async function rescue(
+  url: string,
+  maxChars: number,
+  options: FetchOptions,
+): Promise<FetchOutcome | null> {
+  if (hasFirecrawl()) {
+    const scraped = await firecrawlScrape(url, 15_000);
+    if (scraped.ok) {
+      const text = markdownToText(scraped.markdown);
+      if (text.length >= 120) {
+        return {
+          ok: true,
+          url,
+          finalUrl: url,
+          status: 200,
+          title: scraped.title.length > 0 ? scraped.title : hostOf(url) ?? url,
+          siteName: hostOf(url),
+          publishedAt: scraped.publishedAt,
+          text: truncate(text, Math.max(maxChars, 4_000)),
+          chars: text.length,
+          via: "firecrawl",
+        };
+      }
+    }
+  }
+
+  return tryProxy(url, options);
 }
 
 /** 判断响应体是不是 PDF：看 Content-Type 或文件头 %PDF。 */
