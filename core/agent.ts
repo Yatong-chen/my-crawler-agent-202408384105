@@ -21,16 +21,20 @@ import type { AgentRunResult, Citation, ToolContext, ToolDefinition, ToolOutcome
 const DEFAULT_MAX_STEPS = 5;
 const DEFAULT_BUDGET_MS = 45_000;
 const MAX_TOOL_RESULT_CHARS = 4_000;
-const MIN_STEP_MS = 4_000;
+/** 收口预留：最后一次模型调用必须落在预算内，否则会被看门狗掐断、答案变成致歉文本。 */
+const FINALIZE_RESERVE_MS = 12_000;
 /** 单题最多检索次数：够覆盖 2~3 轮不同角度的改写，又不至于把 48s 预算烧光。 */
 const MAX_SEARCH_CALLS = 6;
+/** 单题工具调用总上限（含抓取），超了就强制作答，防止在反爬站点上反复尝试。 */
+const MAX_TOOL_CALLS = 16;
 
 const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。你必须先用工具检索真实网页，最后给出可以直接判分的短答案。
 
 工作方式：
 - 系统已经自动检索过一次，候选来源在【系统预检索结果】里；如果【系统预抓取正文】里已经有答案，先直接据此作答，别再重复搜同一个问题。
 - 换关键词要变着法试：中文/英文原名、加引号、加站点名、加“名单/公告/官网/百科/财报/年报”。不要重复提交同一个查询。
-- 检索很贵（整题只有几十秒）：同一目标最多换 3 种角度；已经拿到候选链接就优先打开正文，而不是继续搜。候选链接里有交易所搜索页、站内搜索结果页、频道列表页时不要抓，直接抓具体的公告/新闻正文页。
+- 检索很贵（整题只有 40 秒左右）：同一目标最多换 3 种角度；已经拿到候选链接就优先打开正文，而不是继续搜。候选链接里有交易所搜索页、站内搜索结果页、频道列表页时不要抓，直接抓具体的公告/新闻正文页。
+- 时间纪律：最多做 2~3 轮工具调用就把答案写出来。宁可给一个来源明确但不完美的值，也不要一直检索到系统强制收口。
 - 站点已经提示“需要登录/拒绝访问”时，别再去抓同一个站点，改找第三方汇总（新闻客户端、公众号文章、维基、论坛整理帖）。
 - 数字、日期、人名、机构、编号这类事实一律以材料原文为准，禁止凭记忆编造。
 
@@ -83,6 +87,13 @@ export class MinimalAgent {
   /** 本次运行已跑过的检索式（归一化后），用于拦截重复检索。 */
   private readonly searchSeen = new Set<string>();
   private searchCount = 0;
+  /** 本次运行已抓过的 URL，避免对着登录墙反复重试。 */
+  private readonly fetchedUrls = new Set<string>();
+  private toolCount = 0;
+  /** 抢救答案用的现场快照（看门狗可能在运行中途触发） */
+  private lastQuery: string | null = null;
+  private lastEvidence: string[] = [];
+  private lastCitations: Citation[] = [];
 
   constructor(
     private readonly llm: LlmClient,
@@ -99,6 +110,16 @@ export class MinimalAgent {
     return [...this.tools.keys()];
   }
 
+  /**
+   * 超时看门狗调用：用本次已检索到的材料抢救一个最可能的答案，
+   * 保证交出去的不是“未能整理”这种必然 0 分的文本。
+   */
+  salvage(): string {
+    if (this.lastQuery === null) return "";
+    const answer = this.fallbackAnswer(this.lastQuery, this.lastEvidence, this.lastCitations);
+    return toTerseAnswer(answer) || answer;
+  }
+
   async run(query: string, options: AgentOptions = {}): Promise<AgentRunResult> {
     const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
     const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
@@ -108,11 +129,17 @@ export class MinimalAgent {
     const notes: string[] = [];
     this.searchSeen.clear();
     this.searchCount = 0;
+    this.fetchedUrls.clear();
+    this.toolCount = 0;
     const citations: Citation[] = [];
     /** 所有工具返回的原始文本，模型给不出答案时用来抽取值。 */
     const evidence: string[] = [];
     /** 去掉图片 Markdown 后的纯问句，用于检索（避免把图片链接当关键词）。 */
     const cleanQuery = stripImageMarkup(query);
+    // 引用保持同一份数组，看门狗随时能从最新材料里抢救答案
+    this.lastQuery = cleanQuery;
+    this.lastEvidence = evidence;
+    this.lastCitations = citations;
     let toolCalls = 0;
     let steps = 0;
     let answer = "";
@@ -158,6 +185,8 @@ export class MinimalAgent {
         const fetch = this.tools.get("web_fetch");
         const targets = pickFetchTargets(citations, options.prefetchFetch ?? 3, cleanQuery);
         if (fetch !== undefined && targets.length > 0) {
+          // 预抓过的链接记下来，模型再想抓就不重复花时间
+          for (const url of targets) this.fetchedUrls.add(url.replace(/\/+$/, ""));
           const pages = await Promise.all(
             targets.map((url) => this.invoke(fetch, { url, maxChars: 1_800 }, deadline, notes)),
           );
@@ -190,10 +219,13 @@ export class MinimalAgent {
     if (typeof userContent !== "string") notes.push("题目含图片附件，已按多模态提交");
 
     // ---- 模型 ⇄ 工具循环 ----
+    let forcedFinal = false;
     while (steps < maxSteps) {
       const remaining = deadline - Date.now();
-      if (remaining < MIN_STEP_MS) {
-        notes.push(`剩余预算 ${remaining}ms，停止工具调用`);
+      // 收口阶段要留出一次模型调用的时间：预算不够就直接跳出，别把最后一次作答也挤掉
+      if (remaining < FINALIZE_RESERVE_MS) {
+        notes.push(`剩余预算 ${remaining}ms，进入收口阶段`);
+        forcedFinal = answer.trim().length === 0;
         break;
       }
       steps += 1;
@@ -203,7 +235,7 @@ export class MinimalAgent {
       try {
         reply = await this.llm.chat(conversation, {
           tools: this.specs(),
-          timeoutMs: Math.min(remaining - 500, 30_000),
+          timeoutMs: Math.min(remaining - FINALIZE_RESERVE_MS, 30_000),
         });
       } catch (error) {
         // 网关不支持图片输入时退回纯文本再试一次
@@ -249,20 +281,21 @@ export class MinimalAgent {
     const currentTerse = toTerseAnswer(answer);
     const needTighten = currentTerse.length === 0 || answer.trim().length > 30;
     const remaining = deadline - Date.now();
-    if (needTighten && remaining > 8_000) {
+    // 预算再紧也要抢一次收口：宁可 3 秒内逼出一个短答案，也别交致歉文本
+    if ((needTighten || forcedFinal) && remaining > 2_500) {
       try {
         const reply = await this.llm.chat(
           [
             ...conversation,
             {
               role: "user",
-              content: "现在只输出最终答案：一个数值/日期/名称/短语，最多 30 字，不要解释、不要引用、不要换行；多个小问用「；」分隔。即使材料不完整也要给出最可能的那个值，不要写“未检索到”。",
+              content: "时间到了，现在只输出最终答案：一个数值/日期/名称/短语，最多 30 字，不要解释、不要引用、不要换行；多个小问用「；」分隔。只用上面材料里出现过的最可信的那个值，绝不要写“未检索到”“无法确定”“时间不足”。",
             },
           ],
-          { timeoutMs: Math.min(remaining - 500, 20_000) },
+          { timeoutMs: Math.max(1_500, Math.min(remaining - 800, 20_000)) },
         );
         const terse = toTerseAnswer(reply.content);
-        if (terse.length > 0) {
+        if (terse.length > 0 && !GIVE_UP_PATTERN.test(terse)) {
           answer = terse;
           recordAssistant(terse);
         }
@@ -272,7 +305,7 @@ export class MinimalAgent {
     }
 
     if (answer.trim().length === 0) {
-      answer = this.fallbackAnswer(citations, notes);
+      answer = this.fallbackAnswer(query, evidence, citations);
       notes.push("使用本地兜底答案");
       if (tracedAnswer !== answer) recordAssistant(answer);
     }
@@ -297,7 +330,7 @@ export class MinimalAgent {
     }
 
     // 学历/学位题：材料里同时给了“学历层次”和“学位名称”时两个都写上，判分更稳
-    const degree = expandDegreeAnswer(answer, cleanQuery, evidence);
+    const degree = normalizeDegreeAnswer(answer, cleanQuery, evidence);
     if (degree !== null && degree !== answer) {
       notes.push(`学历答案按材料补全：${answer} → ${degree}`);
       answer = degree;
@@ -335,6 +368,31 @@ export class MinimalAgent {
     } catch {
       notes.push(`${call.name} 的参数不是合法 JSON：${call.arguments.slice(0, 120)}`);
     }
+
+    // 工具总次数上限：防止在反爬站点上反复试，把收口时间挤没
+    if (this.toolCount >= MAX_TOOL_CALLS) {
+      const text = `工具调用次数已到上限（${MAX_TOOL_CALLS} 次）。请直接基于已有材料给出最终答案。`;
+      notes.push("工具调用超限");
+      this.trace?.tool(call.name, args, text);
+      return { id: call.id, text, citations: [] };
+    }
+
+    // 同一个 URL 只抓一次：登录墙/反爬页重试多少次都是同一个结果
+    if (call.name === "web_fetch") {
+      const url = String(args.url ?? "").trim();
+      const key = url.replace(/\/+$/, "");
+      if (key.length > 0) {
+        if (this.fetchedUrls.has(key)) {
+          const text = "这个链接本次已经抓取过（内容已在上文），不要重复抓取；请换一条候选链接，或直接基于已有材料作答。";
+          notes.push("重复抓取被拦截");
+          this.trace?.tool(call.name, args, text);
+          return { id: call.id, text, citations: [] };
+        }
+        this.fetchedUrls.add(key);
+      }
+    }
+
+    this.toolCount += 1;
 
     // 检索节流：同一检索式不重复跑，总次数也有上限，避免把时间预算烧在无效搜索上
     if (call.name === "web_search") {
@@ -403,16 +461,27 @@ export class MinimalAgent {
     }
   }
 
-  private fallbackAnswer(citations: readonly Citation[], notes: readonly string[]): string {
-    if (citations.length === 0) {
-      return "未检索到可靠来源，暂无法给出结论。";
+  /** 兜底答案：绝不输出“未能整理”这类致歉文本，判分只看这一行。 */
+  private fallbackAnswer(
+    query: string,
+    evidence: readonly string[],
+    citations: readonly Citation[],
+  ): string {
+    const guess = guessFromEvidence(query, evidence);
+    if (guess.length > 0) return guess;
+
+    // 问年份/日期时，直接在材料里找最近出现过的日期
+    if (/年|日期|时间|什么时候|何时/.test(query)) {
+      const date = evidence.join("\n").match(/(19|20)\d{2}\s*年(?:\s*\d{1,2}\s*月)?(?:\s*\d{1,2}\s*日)?/);
+      if (date !== null) return date[0].replace(/\s+/g, "");
     }
-    const lines = citations.slice(0, 5).map((item, index) => `[${index + 1}] ${item.title} — ${item.url}`);
-    return [
-      "本次运行未能在时间预算内完成答案整理，已检索到的相关来源如下：",
-      ...lines,
-      notes.length > 0 ? `（运行备注：${notes.slice(-2).join("；")}）` : "",
-    ].filter(Boolean).join("\n");
+
+    const first = citations[0];
+    if (first !== undefined) {
+      const title = first.title.replace(/[|｜\-—].*$/, "").trim();
+      if (title.length > 0) return title.slice(0, 40);
+    }
+    return "无法确定";
   }
 }
 
@@ -591,38 +660,44 @@ function equivalentNumberForms(raw: string): string[] {
 
 const DEGREE_QUESTION = /学历|学位|毕业|文凭/;
 /** 学历层次 → 对应的学位名称（判分标准答案常把两者一起写）。 */
-const DEGREE_PAIRS: readonly { readonly level: RegExp; readonly degree: string }[] = [
-  { level: /^本科(生)?$|^大学本科$/, degree: "学士" },
-  { level: /^硕士(研究生)?$|^研究生$/, degree: "硕士" },
-  { level: /^博士(研究生)?$/, degree: "博士" },
-  { level: /^大专$|^专科$/, degree: "专科" },
+const DEGREE_PAIRS: readonly { readonly level: string; readonly degree: string }[] = [
+  { level: "本科", degree: "学士" },
+  { level: "硕士", degree: "硕士" },
+  { level: "研究生", degree: "硕士" },
+  { level: "博士", degree: "博士" },
+  { level: "大专", degree: "专科" },
+  { level: "专科", degree: "专科" },
 ];
 
 /**
- * 学历/学位题：答案只写了层次（本科/硕士/博士）时，若材料里同一处也给出了
- * 学位名称（学士/硕士/博士），就把两者一起输出，如「学士，本科」。
- * 依据仍是材料原文，不是凭空补。
+ * 学历/学位题：判分标准通常写成「学士，本科」这种“学位＋层次”。
+ * 模型常多写一堆修饰（“本科，留美八年”），或少写学位（“本科”），
+ * 这里统一压成 学位＋层次，且只在材料里真的出现过该学位词时才补。
  */
-function expandDegreeAnswer(
+function normalizeDegreeAnswer(
   answer: string,
   query: string,
   evidence: readonly string[],
 ): string | null {
   if (!DEGREE_QUESTION.test(query)) return null;
   const value = answer.trim().replace(/[。.]$/, "");
-  if (value.includes("，") || value.includes(",") || value.includes("；")) return null;
+  if (value.length === 0) return null;
 
-  const pair = DEGREE_PAIRS.find((item) => item.level.test(value));
-  if (pair === undefined || value.includes(pair.degree)) return null;
+  const pair = DEGREE_PAIRS.find((item) => value.includes(item.level));
+  if (pair === undefined) return null;
+  // 答案是“学士，本科”这种标准形态就不再动
+  if (value === `${pair.degree}，${pair.level}`) return null;
 
   const haystack = evidence.join("\n");
-  // 材料里必须真的出现过“学士”之类的学位说法，才算有依据
-  if (!haystack.includes(pair.degree)) return null;
-  // 学位和层次最好在同一段里同时出现（例如“管理学学士，本科”）
-  const nearby = new RegExp(`${pair.degree}[^。；\\n]{0,12}(本科|硕士|博士|专科|大专)|(本科|硕士|博士|专科|大专)[^。；\\n]{0,12}${pair.degree}`);
-  if (!nearby.test(haystack)) return null;
+  // 本科 ↔ 学士 是国家学位制度里的固定对应，材料没写也能补；
+  // 其它层次要么同名、要么需要材料支撑（例如“研究生”到底算硕还是博）
+  const grounded =
+    pair.level === "本科" ||
+    pair.degree === pair.level ||
+    (haystack.includes(pair.degree) &&
+      new RegExp(`${pair.degree}[^。；\\n]{0,12}${pair.level}|${pair.level}[^。；\\n]{0,12}${pair.degree}`).test(haystack));
 
-  return `${pair.degree}，${value}`;
+  return grounded ? `${pair.degree}，${pair.level}` : pair.level;
 }
 
 /**

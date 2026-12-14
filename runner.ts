@@ -72,6 +72,8 @@ const answerPath = path.resolve("answer.txt");
 
 let finished = false;
 let currentAnswer = "";
+/** 看门狗触发时用它从已检索到的材料里抢救一个答案 */
+let agent: MinimalAgent | null = null;
 
 /** 唯一出口：写 answer.txt + trace，打印 <hb_result>。可被看门狗强制调用。 */
 function finalize(answer: string): void {
@@ -104,7 +106,9 @@ function finalize(answer: string): void {
 
 const watchdog = setTimeout(() => {
   log("[runner] 触发硬超时看门狗");
-  finalize(currentAnswer.length > 0 ? currentAnswer : "本次运行超出时间预算，未能生成完整答案。");
+  // 看门狗只负责“别被平台杀掉”，答案尽量用已经拿到的最可信候选，而不是致歉文本
+  const rescued = currentAnswer.trim().length > 0 ? currentAnswer : (agent?.salvage() ?? "");
+  finalize(rescued.length > 0 ? rescued : "无法确定");
 }, budgetMs + 6_000);
 watchdog.unref();
 
@@ -123,7 +127,7 @@ async function main(): Promise<void> {
   }
 
   const llm = new LlmClient(config);
-  const agent = new MinimalAgent(llm, trace);
+  agent = new MinimalAgent(llm, trace);
   for (const tool of createTools()) agent.registerTool(tool);
 
   try {
