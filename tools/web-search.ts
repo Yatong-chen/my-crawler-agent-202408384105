@@ -363,9 +363,31 @@ export function enabledBackends(): Backend[] {
   return picked.length > 0 ? picked : [baidu, bing, so360];
 }
 
+/** 题型识别：不同题型适合的检索补充词不一样，这里只做“通用题型 → 补充词”，不绑定任何具体题目。 */
+const PATTERNS = {
+  /** 数量/金额/比例类，答案是一个精确值 */
+  numeric: /多少|几个|几家|几次|数量|总数|金额|开支|收入|营收|利润|亏损|市值|占比|比例|增长率|单价|费用/,
+  /** 财报/业绩/招股书，答案多数躺在 PDF 公告里 */
+  finance: /财报|年报|季报|中期业绩|业绩|营收|净利|招股书|上市|公告|财报|财年/,
+  /** 溯源类：先找“谁说的”，再查这个人的属性 */
+  attribution: /提出|最早|出处|来源|谁说的|创始人|发明|首先|创始人|首创/,
+  /** 人物属性类 */
+  person: /学历|毕业|院校|出生|年龄|籍贯|职务|简历|经历/,
+} as const;
+
+function supplementFor(query: string): string[] {
+  const extras: string[] = [];
+  if (PATTERNS.finance.test(query)) extras.push("公告 pdf");
+  if (PATTERNS.attribution.test(query)) extras.push("是谁 出处");
+  if (PATTERNS.person.test(query) && PATTERNS.attribution.test(query)) extras.push("个人资料");
+  if (extras.length === 0 && PATTERNS.numeric.test(query)) extras.push("数据 统计");
+  return extras;
+}
+
 /**
- * 查询变体：原句 + 去掉疑问/客套词后的关键词串。
- * 中文问法经常带“截止到…、一共、是多少”，直接搜会稀释关键词。
+ * 查询变体：原句 + 去掉疑问/客套词后的关键词串 + 一个按题型补充的检索式。
+ * 中文问法经常带“截止到…、一共、是多少”，直接搜会稀释关键词；
+ * 财报类补“公告 pdf”、溯源类补“是谁 出处”，能显著提高召回质量。
  */
 export function variantQueries(query: string): string[] {
   const base = query.trim();
@@ -375,18 +397,45 @@ export function variantQueries(query: string): string[] {
     .replace(/[？?！!。，,、\s]+/g, " ")
     .trim();
   if (stripped.length >= 4 && stripped !== base) list.push(stripped);
-  return list.slice(0, 2);
+
+  const seed = stripped.length >= 4 ? stripped : base;
+  for (const extra of supplementFor(base)) {
+    const variant = `${seed} ${extra}`.trim();
+    if (!list.includes(variant)) list.push(variant);
+  }
+  return list.slice(0, 3);
 }
 
-/** 查询关键词，用于过滤跑题结果。 */
+/** 检索里没有信息量的词，留着只会让相关性打分失真。 */
+const STOPWORDS = new Set([
+  "多少", "几个", "几家", "几次", "什么", "怎么", "如何", "哪些", "哪个", "是否",
+  "请问", "截止", "截至", "一共", "共计", "总共", "大概", "分别", "以及", "并且",
+  "还是", "可以", "我们", "你们", "他们", "这个", "那个", "这样", "那样", "的是",
+  "是多", "少个", "问题", "答案", "告诉", "知道", "一下", "帮我", "查询", "统计",
+]);
+
+/** 查询关键词，用于过滤跑题结果与挑抓取目标。中文按二元组切，过滤停用词。 */
 export function queryTokens(query: string): string[] {
   const cleaned = query
     .replace(/[？?！!。，,、：:；;""''（）()《》【】[\]]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  const tokens = cleaned.split(" ").filter((token) => token.length >= 2);
-  if (tokens.length > 0) return tokens;
-  return cleaned.length >= 2 ? [cleaned] : [];
+
+  const tokens = new Set<string>();
+  for (const word of cleaned.match(/[A-Za-z0-9][A-Za-z0-9.\-]{1,}/g) ?? []) {
+    if (word.length >= 2) tokens.add(word.toLowerCase());
+  }
+  for (const run of cleaned.match(/[\u4e00-\u9fa5]{2,}/g) ?? []) {
+    if (run.length === 2) {
+      if (!STOPWORDS.has(run)) tokens.add(run);
+      continue;
+    }
+    for (let i = 0; i + 1 < run.length; i += 1) {
+      const bigram = run.slice(i, i + 2);
+      if (!STOPWORDS.has(bigram)) tokens.add(bigram);
+    }
+  }
+  return [...tokens];
 }
 
 function isRelevant(hit: Citation, tokens: readonly string[]): boolean {

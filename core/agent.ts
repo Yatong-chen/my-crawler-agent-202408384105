@@ -13,6 +13,7 @@
 
 import { dim, log, logTool, yellow } from "./log.ts";
 import { buildUserContent, stripImageMarkup } from "./attachment.ts";
+import { queryTokens } from "../tools/web-search.ts";
 import type { LlmClient, LlmToolCall } from "./llm.ts";
 import type { TraceRecorder } from "./trace.ts";
 import type { AgentRunResult, Citation, ToolContext, ToolDefinition, ToolOutcome } from "./types.ts";
@@ -25,8 +26,9 @@ const MIN_STEP_MS = 4_000;
 const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。你必须先用工具检索真实网页，最后给出可以直接判分的短答案。
 
 工作方式：
-- 系统已经自动检索过一次，候选来源在【系统预检索结果】里；足够就直接作答，不够再调用 web_search 换关键词、或用 web_fetch 打开具体页面核对。
+- 系统已经自动检索过一次，候选来源在【系统预检索结果】里；如果【系统预抓取正文】里已经有答案，先直接据此作答，别再重复搜同一个问题。
 - 换关键词要变着法试：中文/英文原名、加引号、加站点名、加“名单/公告/官网/百科/财报/年报”。不要重复提交同一个查询。
+- 站点已经提示“需要登录/拒绝访问”时，别再去抓同一个站点，改找第三方汇总（新闻客户端、公众号文章、维基、论坛整理帖）。
 - 数字、日期、人名、机构、编号这类事实一律以材料原文为准，禁止凭记忆编造。
 
 二跳问题（题目问的是“某人/某物的某个属性”，但材料里只先出现这个人/物）：
@@ -273,6 +275,13 @@ export class MinimalAgent {
       }
     }
 
+    // 数字对不上材料 = 大概率是编的，换成材料里真正出现过的值
+    const aligned = alignNumericAnswer(answer, cleanQuery, evidence);
+    if (aligned !== null && aligned !== answer) {
+      notes.push(`答案数值在材料中无出处，按材料校正：${answer} → ${aligned}`);
+      answer = aligned;
+    }
+
     const elapsedMs = Date.now() - startedAt;
     const unique = dedupeCitations(citations);
     return { answer: answer.trim(), citations: unique, steps, toolCalls, elapsedMs, notes };
@@ -462,40 +471,74 @@ function pickFetchTargets(citations: readonly Citation[], count: number, query =
 }
 
 /** 中文按二元组、英文数字按词切分，用来粗判相关性。 */
-function queryTokens(query: string): string[] {
-  const text = query.replace(/[，。？！、；：“”‘’（）()【】\[\]]/g, " ");
-  const tokens = new Set<string>();
-  for (const word of text.match(/[A-Za-z0-9][A-Za-z0-9.\-]{1,}/g) ?? []) {
-    if (word.length >= 2) tokens.add(word.toLowerCase());
-  }
-  for (const run of text.match(/[\u4e00-\u9fa5]{2,}/g) ?? []) {
-    for (let i = 0; i + 1 < run.length; i += 1) tokens.add(run.slice(i, i + 2));
-  }
-  return [...tokens];
-}
-
 function relevance(item: Citation, tokens: readonly string[]): number {
   if (tokens.length === 0) return 0;
   const haystack = `${item.title} ${item.snippet ?? ""}`.toLowerCase();
   let score = 0;
   for (const token of tokens) {
+    // 纯数字/日期片段（2026、12月）几乎在任何页面都命中，不能用来判相关性
+    if (!KEEP_TOKEN.test(token)) continue;
     if (haystack.includes(token)) score += 1;
   }
   return score;
 }
 
+/** 参与相关性打分的词：至少含一个汉字或字母，纯数字不算。 */
+const KEEP_TOKEN = /[\u4e00-\u9fa5A-Za-z]/;
+
 const GIVE_UP_PATTERN = /未检索到|无法确定|无法判断|没有找到|未找到|不知道|不明确/;
+
+/** 数值型问题：答案应该是一个数，而不是一句话。 */
+const NUMERIC_QUESTION = /多少|几个|几家|几次|数量|总数|金额|开支|收入|营收|利润|亏损|市值|占比|比例|单价|费用|美元|元|万|亿/;
+const NUMBER_IN_TEXT = /\d[\d,.]*\s*(?:万|亿|千)?/g;
+
+/** 把 "1,234" "1234万" 之类的写法归一，便于比对同一个数。 */
+function normalizeNumber(raw: string): string {
+  return raw.replace(/[,\s]/g, "").replace(/[.。]$/, "");
+}
+
+/**
+ * 数字自洽校验：模型给的数若在所有材料里都找不到原始出处，就认为它编了，
+ * 换成材料里与题目关键词同现次数最多的那个数。返回 null 表示不用改。
+ */
+function alignNumericAnswer(
+  answer: string,
+  query: string,
+  evidence: readonly string[],
+): string | null {
+  if (evidence.length === 0) return null;
+  if (!NUMERIC_QUESTION.test(query)) return null;
+
+  const answerNumbers = (answer.match(NUMBER_IN_TEXT) ?? []).map(normalizeNumber).filter((n) => n.length > 0);
+  if (answerNumbers.length === 0) return null;
+
+  const haystack = evidence.join("\n").replace(/,/g, "");
+  const missing = answerNumbers.filter((num) => !haystack.includes(num));
+  // 只要主数字在材料里出现过，就认为模型是从材料里取的，不动它
+  if (missing.length === 0) return null;
+
+  const guess = guessFromEvidence(query, evidence);
+  if (guess.length === 0) return null;
+  const guessNumber = normalizeNumber(guess.match(NUMBER_IN_TEXT)?.[0] ?? "");
+  if (guessNumber.length === 0 || answerNumbers.includes(guessNumber)) return null;
+  return guess;
+}
+
+/** 量词/单位：只有贴着这些词的数才当成"数量答案"，避免把年份当答案。 */
+const QUANTITY_NUMBER = /(\d[\d,]{2,}(?:\.\d+)?|\d+(?:\.\d+)?)\s*(万|亿|个|次|美元|元|人|%|％|篇|条|家|倍|美元)/;
+const YEAR_LIKE = /^(19|20)\d{2}$/;
 
 /**
  * 模型摆烂（写“未检索到”之类）时的最后一道兜底：
- * 在材料里找出与题目关键词重合最多、且带数值的那一行，把数值提出来当作答案。
+ * 在材料里找出与题目关键词重合最多、且带**数量**的那一行，把数值提出来当作答案。
+ * 只认“数字+量词”的形态，避免把 2026 这种年份当答案。
  */
 function guessFromEvidence(query: string, evidence: readonly string[]): string {
   if (evidence.length === 0) return "";
-  const tokens = queryTokens(query);
+  const tokens = queryTokens(query).filter((token) => KEEP_TOKEN.test(token));
   if (tokens.length === 0) return "";
 
-  const numberPattern = /(\d[\d,.]*\s*(?:万|亿|千)?\s*(?:美元|元|个|次|年|月|日|人|%|％|篇|条|米|公里|km|GB)?)/;
+  const asksYear = /年|日期|时间|什么时候|何时/.test(query);
   let best = "";
   let bestScore = 0;
 
@@ -504,11 +547,15 @@ function guessFromEvidence(query: string, evidence: readonly string[]): string {
       const text = line.trim();
       if (text.length === 0 || text.length > 300) continue;
       const hits = tokens.filter((token) => text.toLowerCase().includes(token)).length;
-      if (hits < 2) continue;
-      const match = numberPattern.exec(text);
+      if (hits < 3) continue;
+
+      const match = QUANTITY_NUMBER.exec(text);
       if (match === null) continue;
-      const value = match[1].trim();
-      const score = hits * 10 + (/\d{3,}/.test(value) ? 3 : 0) - Math.floor(text.length / 100);
+      const value = match[0].trim();
+      const number = normalizeNumber(match[1]);
+      if (!asksYear && YEAR_LIKE.test(number)) continue;
+
+      const score = hits * 10 + (/\d{3,}/.test(number) ? 3 : 0) - Math.floor(text.length / 100);
       if (score > bestScore) {
         bestScore = score;
         best = value;
