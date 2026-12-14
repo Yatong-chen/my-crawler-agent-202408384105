@@ -26,6 +26,8 @@ const SNIPPET_LIMIT = 320;
 interface Backend {
   readonly name: string;
   readonly weight: number;
+  /** true 表示只对原始查询词跑一次，不跟变体一起重复消耗额度（Firecrawl 这种按次计费的后端用）。 */
+  readonly onlyPrimaryVariant?: boolean;
   readonly run: (query: string, limit: number, timeoutMs: number, signal?: AbortSignal) => Promise<Citation[]>;
 }
 
@@ -348,9 +350,32 @@ const searxng: Backend = {
   },
 };
 
-const ALL_BACKENDS: Readonly<Record<string, Backend>> = { baidu, bing, so360, duckduckgo, searxng };
+/**
+ * Firecrawl 搜索：走第三方索引（Google 系），中文长尾、财报公告这类
+ * 本地引擎经常给不出结果的查询，它能直接命中正文摘要。
+ * 未配置 key 时后端列表里不会出现它；FIRECRAWL_SEARCH=0 可关闭。
+ * 只对原始查询词跑一次（不跑变体），控制额度消耗。
+ */
+const firecrawl: Backend = {
+  name: "firecrawl",
+  weight: 1.15,
+  onlyPrimaryVariant: true,
+  async run(query, limit, timeoutMs) {
+    const result = await firecrawlSearch(query, Math.max(limit, 8), Math.min(timeoutMs, 12_000));
+    if (!result.ok) throw new Error(result.error ?? "firecrawl 搜索失败");
+    return result.hits.map((hit) => ({
+      title: hit.title.length > 0 ? hit.title : hit.url,
+      url: hit.url,
+      siteName: hostOf(hit.url),
+      snippet: clip(hit.snippet),
+      publishedAt: dateFrom(`${hit.title} ${hit.snippet}`),
+    }));
+  },
+};
 
-/** 读取 SEARCH_BACKENDS（逗号分隔），默认 baidu + bing + so360。 */
+const ALL_BACKENDS: Readonly<Record<string, Backend>> = { baidu, bing, so360, duckduckgo, searxng, firecrawl };
+
+/** 读取 SEARCH_BACKENDS（逗号分隔），默认 baidu + bing + so360；配了 Firecrawl key 就自动带上它。 */
 export function enabledBackends(): Backend[] {
   const raw = (process.env.SEARCH_BACKENDS ?? "baidu,bing,so360")
     .split(",")
@@ -361,7 +386,12 @@ export function enabledBackends(): Backend[] {
     .map((name) => ALL_BACKENDS[name])
     .filter((backend): backend is Backend => backend !== undefined);
 
-  return picked.length > 0 ? picked : [baidu, bing, so360];
+  const base = picked.length > 0 ? picked : [baidu, bing, so360];
+  const withFirecrawl =
+    hasFirecrawl() && process.env.FIRECRAWL_SEARCH !== "0" && !base.some((item) => item.name === "firecrawl")
+      ? [...base, firecrawl]
+      : base;
+  return withFirecrawl;
 }
 
 /** 题型识别：不同题型适合的检索补充词不一样，这里只做“通用题型 → 补充词”，不绑定任何具体题目。 */
@@ -442,7 +472,18 @@ export function queryTokens(query: string): string[] {
 function isRelevant(hit: Citation, tokens: readonly string[]): boolean {
   if (tokens.length === 0) return true;
   const text = `${hit.title} ${hit.snippet ?? ""}`.toLowerCase();
-  return tokens.some((token) => text.includes(token.toLowerCase()));
+  const matched = tokens.filter((token) => text.includes(token.toLowerCase())).length;
+  // 命中的词太少说明只是“擦边”结果（比如查词义/字义时命中单个汉字），
+  // 关键词有两个以上时要求至少命中 2 个
+  return matched >= Math.min(2, tokens.length);
+}
+
+/** 只会给出字义、拼音、笔顺的字典站，答案类问题里基本没用，压低排序。 */
+const DICTIONARY_HOSTS = /(zdic\.net|hanyuguoxue\.com|hgcha\.com|zd\.iciba\.com|dict\.youdao\.com|cidian\.|zidian\.|hanyu\.baidu\.com|guoxuedashi\.)/i;
+
+/** 站内搜索页 / 频道列表页 / 分页：只有链接没有答案。 */
+function isListingUrl(url: string): boolean {
+  return /(\/search|\/titlesearch|\/so\?|\/s\?|[?&](q|query|keyword|kw|wd)=|\/list(?:[/?#]|$)|\/page\/\d+)/i.test(url);
 }
 
 function titleKey(title: string): string {
@@ -510,23 +551,35 @@ export function fuse(
 
   const tokens = queryTokens(query);
   const scored = [...buckets.values()]
-    .map((item) => ({
-      title: item.title,
-      url: item.url,
-      siteName: item.siteName,
-      snippet: item.snippet,
-      publishedAt: item.publishedAt,
-      // 多后端共识额外加权
-      score: item.score + (item.backends.size - 1) * 0.05,
-      backends: [...item.backends],
-    }))
-    // 过滤搜索引擎自身的广告中转页（可用的 /link 跳转除外）
+    .map((item) => {
+      let score = item.score + (item.backends.size - 1) * 0.05;
+      // 字典站给不了事实答案；站点首页里通常也没有具体数据
+      if (DICTIONARY_HOSTS.test(item.url)) score *= 0.3;
+      try {
+        if (new URL(item.url).pathname.replace(/\/+$/, "") === "") score *= 0.7;
+      } catch {
+        // 解析不了的链接保持原分值
+      }
+      return {
+        title: item.title,
+        url: item.url,
+        siteName: item.siteName,
+        snippet: item.snippet,
+        publishedAt: item.publishedAt,
+        score,
+        backends: [...item.backends],
+      };
+    })
+    // 过滤搜索引擎自身的广告中转页（可用的 /link 跳转除外）与站内列表页
     .filter((item) => {
       try {
         const parsed = new URL(item.url);
         const host = parsed.hostname.replace(/^www\./, "");
         if (host === "bing.com" || host === "so.com") return parsed.pathname.startsWith("/link");
-        return true;
+        // 搜索引擎自己的跳转壳（Google 的 /goto、/url，DDG 的 /l），抓不到真页面
+        if (/(^|\.)google\.[a-z.]+$/.test(host) || /(^|\.)googleusercontent\.com$/.test(host)) return false;
+        if (host === "duckduckgo.com" && parsed.pathname.startsWith("/l")) return false;
+        return !isListingUrl(item.url);
       } catch {
         return false;
       }
@@ -571,7 +624,8 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
 
   const tasks: Promise<{ backend: Backend; hits: Citation[]; ms: number; error?: string }>[] = [];
   for (const backend of backends) {
-    for (const variant of queries) {
+    for (const [index, variant] of queries.entries()) {
+      if (backend.onlyPrimaryVariant === true && index > 0) continue;
       const startedAt = Date.now();
       tasks.push(
         backend.run(variant, 10, timeoutMs, options.signal)
@@ -602,30 +656,7 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
     });
   }
 
-  // 本地后端全挂（风控、断网）时，用 Firecrawl 的搜索接口补一轮，保证检索链路不空转
-  const allFailed = [...reports.values()].every((item) => !item.ok);
-  if (allFailed && hasFirecrawl()) {
-    const startedAt = Date.now();
-    const fallback = await firecrawlSearch(query, Math.max(limit, 8), timeoutMs);
-    contributions.push({
-      backend: "firecrawl",
-      weight: 1,
-      hits: fallback.hits.map((hit) => ({
-        title: hit.title,
-        url: hit.url,
-        siteName: hostOf(hit.url),
-        snippet: hit.snippet.length > 0 ? hit.snippet : null,
-        publishedAt: dateFrom(`${hit.title} ${hit.snippet}`),
-      })),
-    });
-    reports.set("firecrawl", {
-      ok: fallback.ok,
-      count: fallback.hits.length,
-      ms: Date.now() - startedAt,
-      error: fallback.error,
-    });
-  }
-
+  // 本地后端全挂时不再单独补 Firecrawl：它已经是常规后端之一
   const hits = fuse(contributions, limit, query);
   const report: SearchReport = {
     query,

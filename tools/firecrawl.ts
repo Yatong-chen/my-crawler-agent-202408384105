@@ -93,6 +93,13 @@ export interface FirecrawlHit {
   readonly snippet: string;
 }
 
+interface FirecrawlRow {
+  readonly title?: string;
+  readonly url?: string;
+  readonly description?: string;
+  readonly markdown?: string;
+}
+
 /** 用 Firecrawl 的搜索接口补一轮检索（本地后端全挂或结果太差时用）。 */
 export async function firecrawlSearch(
   query: string,
@@ -119,8 +126,9 @@ export async function firecrawlSearch(
       | {
         success?: boolean;
         error?: string;
-        data?: readonly { title?: string; url?: string; description?: string; markdown?: string }[];
-        web?: readonly { title?: string; url?: string; description?: string }[];
+        // v2 的返回是 { data: { web: [...] } }，也兼容 data 直接是数组的老结构
+        data?: readonly FirecrawlRow[] | { web?: readonly FirecrawlRow[]; news?: readonly FirecrawlRow[] };
+        web?: readonly FirecrawlRow[];
       }
       | null;
 
@@ -128,8 +136,14 @@ export async function firecrawlSearch(
       return { ok: false, hits: [], error: `HTTP ${response.status}` };
     }
 
-    const rows: readonly { title?: string; url?: string; description?: string; markdown?: string }[] =
-      payload.data ?? payload.web ?? [];
+    const raw = payload.data;
+    const rows: readonly FirecrawlRow[] = Array.isArray(raw)
+      ? (raw as readonly FirecrawlRow[])
+      : [
+        ...((raw as { web?: readonly FirecrawlRow[] } | undefined)?.web ?? []),
+        ...((raw as { news?: readonly FirecrawlRow[] } | undefined)?.news ?? []),
+        ...(payload.web ?? []),
+      ];
     const hits: FirecrawlHit[] = [];
     for (const row of rows) {
       if (typeof row.url !== "string" || row.url.length === 0) continue;

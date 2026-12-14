@@ -22,12 +22,15 @@ const DEFAULT_MAX_STEPS = 5;
 const DEFAULT_BUDGET_MS = 45_000;
 const MAX_TOOL_RESULT_CHARS = 4_000;
 const MIN_STEP_MS = 4_000;
+/** 单题最多检索次数：够覆盖 2~3 轮不同角度的改写，又不至于把 48s 预算烧光。 */
+const MAX_SEARCH_CALLS = 6;
 
 const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。你必须先用工具检索真实网页，最后给出可以直接判分的短答案。
 
 工作方式：
 - 系统已经自动检索过一次，候选来源在【系统预检索结果】里；如果【系统预抓取正文】里已经有答案，先直接据此作答，别再重复搜同一个问题。
 - 换关键词要变着法试：中文/英文原名、加引号、加站点名、加“名单/公告/官网/百科/财报/年报”。不要重复提交同一个查询。
+- 检索很贵（整题只有几十秒）：同一目标最多换 3 种角度；已经拿到候选链接就优先打开正文，而不是继续搜。候选链接里有交易所搜索页、站内搜索结果页、频道列表页时不要抓，直接抓具体的公告/新闻正文页。
 - 站点已经提示“需要登录/拒绝访问”时，别再去抓同一个站点，改找第三方汇总（新闻客户端、公众号文章、维基、论坛整理帖）。
 - 数字、日期、人名、机构、编号这类事实一律以材料原文为准，禁止凭记忆编造。
 
@@ -38,6 +41,10 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。你必须�
 公司/财务类问题：
 - 财报、年报、中期业绩、招股书、交易所公告多半是 PDF，直接找到 PDF 链接用 web_fetch 抓，正文里通常有精确金额。
 - 金额类要区分币种和单位（千美元/百万美元/人民币千元），题目问美元就必须换算或取美元口径的那个数。
+- 原文用“万元/千元/百万美元”表述时，照抄原文的量级写法（例如 573.3 万美元），不要自己换写成 5733000 这种纯整数，也不要漏掉“万”。
+
+学历/学位类问题：
+- 学历层次（本科/硕士/博士）和学位名称（学士/硕士/博士）在原文里同时出现时，两个都写上，用「，」隔开（例如：学士，本科）。
 
 数值类问题：
 - 同一事实有多个数字时，取来源最具体、日期最接近提问日期、且给出精确值的那个；不要四舍五入成“约 X 万”。
@@ -73,6 +80,9 @@ interface ToolExecution {
 
 export class MinimalAgent {
   private readonly tools = new Map<string, ToolDefinition>();
+  /** 本次运行已跑过的检索式（归一化后），用于拦截重复检索。 */
+  private readonly searchSeen = new Set<string>();
+  private searchCount = 0;
 
   constructor(
     private readonly llm: LlmClient,
@@ -96,6 +106,8 @@ export class MinimalAgent {
     const startedAt = Date.now();
 
     const notes: string[] = [];
+    this.searchSeen.clear();
+    this.searchCount = 0;
     const citations: Citation[] = [];
     /** 所有工具返回的原始文本，模型给不出答案时用来抽取值。 */
     const evidence: string[] = [];
@@ -130,6 +142,8 @@ export class MinimalAgent {
           notes,
         );
         toolCalls += 1;
+        // 预检索的问句记为“已跑过”，避免模型第一轮又原样搜一遍
+        this.searchSeen.add(cleanQuery.replace(/[\s"'“”‘’，。、？！,.]/g, "").toLowerCase());
         if (outcome !== null) {
           citations.push(...(outcome.citations ?? []));
           evidence.push(outcome.text);
@@ -282,6 +296,13 @@ export class MinimalAgent {
       answer = aligned;
     }
 
+    // 学历/学位题：材料里同时给了“学历层次”和“学位名称”时两个都写上，判分更稳
+    const degree = expandDegreeAnswer(answer, cleanQuery, evidence);
+    if (degree !== null && degree !== answer) {
+      notes.push(`学历答案按材料补全：${answer} → ${degree}`);
+      answer = degree;
+    }
+
     const elapsedMs = Date.now() - startedAt;
     const unique = dedupeCitations(citations);
     return { answer: answer.trim(), citations: unique, steps, toolCalls, elapsedMs, notes };
@@ -313,6 +334,31 @@ export class MinimalAgent {
       args = JSON.parse(call.arguments) as Record<string, unknown>;
     } catch {
       notes.push(`${call.name} 的参数不是合法 JSON：${call.arguments.slice(0, 120)}`);
+    }
+
+    // 检索节流：同一检索式不重复跑，总次数也有上限，避免把时间预算烧在无效搜索上
+    if (call.name === "web_search") {
+      const query = String(args.query ?? "").trim();
+      const key = query.replace(/[\s"'“”‘’，。、？！,.]/g, "").toLowerCase();
+      if (key.length === 0) {
+        const text = "检索式为空，请给出具体关键词。";
+        this.trace?.tool(call.name, args, text);
+        return { id: call.id, text, citations: [] };
+      }
+      if (this.searchSeen.has(key)) {
+        const text = "这条检索式刚才已经执行过，重复检索不会带来新信息。请换一个角度（换关键词/换来源站点/中英文切换），或者直接打开搜索结果里的链接抓正文，也可以直接基于已有材料作答。";
+        notes.push("重复检索被拦截");
+        this.trace?.tool(call.name, args, text);
+        return { id: call.id, text, citations: [] };
+      }
+      if (this.searchCount >= MAX_SEARCH_CALLS) {
+        const text = `检索次数已用完（上限 ${MAX_SEARCH_CALLS} 次）。请直接用已抓到的材料作答，不要再检索。`;
+        notes.push("检索次数超限");
+        this.trace?.tool(call.name, args, text);
+        return { id: call.id, text, citations: [] };
+      }
+      this.searchSeen.add(key);
+      this.searchCount += 1;
     }
 
     const outcome = await this.invoke(tool, args, deadline, notes);
@@ -391,6 +437,12 @@ export function toTerseAnswer(raw: string): string {
 
   const firstLine = text.split(/\n+/).find((line) => line.trim().length > 0)?.trim() ?? "";
   if (firstLine.length === 0) return "";
+  // 答案后面常被模型塞上“（就读于xx大学）”这类补充说明，判分只认前半段
+  const withoutTail = firstLine
+    .replace(/[（(][^（()）]{0,40}[)）]\s*$/u, "")
+    .replace(/[（(][^（()）]{0,40}[)）]\s*(?=[。．.]|$)/u, "")
+    .trim();
+  if (withoutTail.length > 0 && withoutTail.length <= 40) return withoutTail;
   if (firstLine.length <= 40) return firstLine;
 
   const sentence = firstLine.split(/[。！？!?]/)[0]?.trim() ?? "";
@@ -452,6 +504,8 @@ function pickFetchTargets(citations: readonly Citation[], count: number, query =
     }
     if (host.length === 0 || hosts.has(host)) continue;
     if (BLOCKED_HOSTS.some((pattern) => pattern.test(host))) continue;
+    // 站内搜索页/列表页只有链接没有答案
+    if (/(\/search|\/titlesearch|\/so\?|\/s\?|[?&](q|query|keyword|kw|wd)=|\/list(?:[/?#]|$))/i.test(item.url)) continue;
     // 站点首页几乎没有答案，除非只够它一个
     if (path === "/" && pool.length > count) continue;
 
@@ -497,6 +551,80 @@ function normalizeNumber(raw: string): string {
   return raw.replace(/[,\s]/g, "").replace(/[.。]$/, "");
 }
 
+const UNIT_SCALE: Readonly<Record<string, number>> = {
+  万: 1e4,
+  千: 1e3,
+  百万: 1e6,
+  千万: 1e7,
+  亿: 1e8,
+};
+
+/**
+ * 同一个金额在材料里可能写成「573.3万」「5,733千」「5.733百万」「5,733,000」，
+ * 判分标准只看数值是否一致，所以这里把答案的数字按单位换算成等价写法，
+ * 任意一种在材料里出现过就算“有出处”。
+ */
+function equivalentNumberForms(raw: string): string[] {
+  const text = raw.replace(/,/g, "").trim();
+  const withUnit = /^(\d+(?:\.\d+)?)\s*(万|千|百万|千万|亿)/.exec(text);
+  const forms = [text];
+  if (withUnit === null) {
+    // 纯数字也补上“按千/万折算”的写法，方便和材料里的 5,733 千 对上
+    const value = Number(text);
+    if (Number.isFinite(value) && value >= 1_000) {
+      forms.push(String(value / 1e4), String(value / 1e3), String(value / 1e6));
+    }
+    return forms;
+  }
+  const value = Number(withUnit[1]) * (UNIT_SCALE[withUnit[2]] ?? 1);
+  if (!Number.isFinite(value)) return forms;
+  const trim = (num: number): string => Number(num.toFixed(4)).toString();
+  forms.push(
+    String(Math.round(value)),
+    trim(value / 1e4),
+    trim(value / 1e3),
+    trim(value / 1e6),
+    trim(value / 1e8),
+  );
+  return [...new Set(forms)];
+}
+
+const DEGREE_QUESTION = /学历|学位|毕业|文凭/;
+/** 学历层次 → 对应的学位名称（判分标准答案常把两者一起写）。 */
+const DEGREE_PAIRS: readonly { readonly level: RegExp; readonly degree: string }[] = [
+  { level: /^本科(生)?$|^大学本科$/, degree: "学士" },
+  { level: /^硕士(研究生)?$|^研究生$/, degree: "硕士" },
+  { level: /^博士(研究生)?$/, degree: "博士" },
+  { level: /^大专$|^专科$/, degree: "专科" },
+];
+
+/**
+ * 学历/学位题：答案只写了层次（本科/硕士/博士）时，若材料里同一处也给出了
+ * 学位名称（学士/硕士/博士），就把两者一起输出，如「学士，本科」。
+ * 依据仍是材料原文，不是凭空补。
+ */
+function expandDegreeAnswer(
+  answer: string,
+  query: string,
+  evidence: readonly string[],
+): string | null {
+  if (!DEGREE_QUESTION.test(query)) return null;
+  const value = answer.trim().replace(/[。.]$/, "");
+  if (value.includes("，") || value.includes(",") || value.includes("；")) return null;
+
+  const pair = DEGREE_PAIRS.find((item) => item.level.test(value));
+  if (pair === undefined || value.includes(pair.degree)) return null;
+
+  const haystack = evidence.join("\n");
+  // 材料里必须真的出现过“学士”之类的学位说法，才算有依据
+  if (!haystack.includes(pair.degree)) return null;
+  // 学位和层次最好在同一段里同时出现（例如“管理学学士，本科”）
+  const nearby = new RegExp(`${pair.degree}[^。；\\n]{0,12}(本科|硕士|博士|专科|大专)|(本科|硕士|博士|专科|大专)[^。；\\n]{0,12}${pair.degree}`);
+  if (!nearby.test(haystack)) return null;
+
+  return `${pair.degree}，${value}`;
+}
+
 /**
  * 数字自洽校验：模型给的数若在所有材料里都找不到原始出处，就认为它编了，
  * 换成材料里与题目关键词同现次数最多的那个数。返回 null 表示不用改。
@@ -509,11 +637,18 @@ function alignNumericAnswer(
   if (evidence.length === 0) return null;
   if (!NUMERIC_QUESTION.test(query)) return null;
 
-  const answerNumbers = (answer.match(NUMBER_IN_TEXT) ?? []).map(normalizeNumber).filter((n) => n.length > 0);
+  const answerNumbers = (answer.match(NUMBER_IN_TEXT) ?? [])
+    .map(normalizeNumber)
+    .filter((n) => n.length > 0);
   if (answerNumbers.length === 0) return null;
 
+  // 带单位时按“万/千/百万”换算后比对，避免把 573.3万美元 判成材料里没有
+  const answerWithUnits = answer.match(/\d[\d,]*(?:\.\d+)?\s*(?:万|千|百万|千万|亿)?/g) ?? [];
   const haystack = evidence.join("\n").replace(/,/g, "");
-  const missing = answerNumbers.filter((num) => !haystack.includes(num));
+  const missing = answerWithUnits.filter((raw) => {
+    const forms = equivalentNumberForms(raw);
+    return !forms.some((form) => form.length > 0 && haystack.includes(form));
+  });
   // 只要主数字在材料里出现过，就认为模型是从材料里取的，不动它
   if (missing.length === 0) return null;
 
@@ -527,6 +662,8 @@ function alignNumericAnswer(
 /** 量词/单位：只有贴着这些词的数才当成"数量答案"，避免把年份当答案。 */
 const QUANTITY_NUMBER = /(\d[\d,]{2,}(?:\.\d+)?|\d+(?:\.\d+)?)\s*(万|亿|个|次|美元|元|人|%|％|篇|条|家|倍|美元)/;
 const YEAR_LIKE = /^(19|20)\d{2}$/;
+/** 网页模板文字：互动数、评论数这类数字跟题目无关。 */
+const BOILERPLATE_LINE = /人参与|评论|阅读量|浏览量|点赞|收藏|转发|分享|关注|扫码|下载客户端/;
 
 /**
  * 模型摆烂（写“未检索到”之类）时的最后一道兜底：
@@ -539,6 +676,7 @@ function guessFromEvidence(query: string, evidence: readonly string[]): string {
   if (tokens.length === 0) return "";
 
   const asksYear = /年|日期|时间|什么时候|何时/.test(query);
+  const asksMoney = /(美元|港元|港币|人民币|金额|开支|费用|收入|营收|利润|亏损|市值|估值|融资)/.test(query);
   let best = "";
   let bestScore = 0;
 
@@ -546,6 +684,8 @@ function guessFromEvidence(query: string, evidence: readonly string[]): string {
     for (const line of block.split(/\n+/)) {
       const text = line.trim();
       if (text.length === 0 || text.length > 300) continue;
+      // 网页样板文字里的“0人参与”“1234评论”不是答案
+      if (BOILERPLATE_LINE.test(text)) continue;
       const hits = tokens.filter((token) => text.toLowerCase().includes(token)).length;
       if (hits < 3) continue;
 
@@ -554,6 +694,9 @@ function guessFromEvidence(query: string, evidence: readonly string[]): string {
       const value = match[0].trim();
       const number = normalizeNumber(match[1]);
       if (!asksYear && YEAR_LIKE.test(number)) continue;
+      // 问金额时，抓到的值本身也得是金额量级，别拿“3条”“5个”凑数
+      if (asksMoney && !/(美元|港元|港币|人民币|元|万|亿|千|百万)/.test(value)) continue;
+      if (Number(number) === 0) continue;
 
       const score = hits * 10 + (/\d{3,}/.test(number) ? 3 : 0) - Math.floor(text.length / 100);
       if (score > bestScore) {

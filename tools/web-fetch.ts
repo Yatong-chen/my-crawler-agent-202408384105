@@ -67,6 +67,28 @@ function isLoginWall(url: string): boolean {
   }
 }
 
+/**
+ * 站内搜索页 / 列表页 / 分页：这些页面只有一堆链接，没有答案，
+ * 抓下来纯浪费时间和额度，直接提示模型去抓具体的详情页。
+ */
+const SEARCH_PAGE_PATTERNS: readonly RegExp[] = [
+  /\/search(?:[/?#]|$)/i,
+  /\/titlesearch/i,
+  /\/so\?/i,
+  /\/s\?[^#]*\bq=/i,
+  /[?&](?:q|query|keyword|kw|wd|searchword)=/i,
+  /\/list(?:[/?#]|$)/i,
+  /\/page\/\d+/i,
+];
+
+function isSearchPage(url: string): boolean {
+  try {
+    return SEARCH_PAGE_PATTERNS.some((pattern) => pattern.test(url));
+  } catch {
+    return false;
+  }
+}
+
 export interface FetchOutcome {
   readonly ok: boolean;
   readonly url: string;
@@ -102,6 +124,10 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
     const rescued = await rescue(url, maxChars, options);
     if (rescued !== null) return rescued;
     return emptyOutcome(url, "该站点需要登录才能看内容（匿名访问必被拦），请改用搜索结果摘要或换其他来源站点");
+  }
+
+  if (isSearchPage(url)) {
+    return emptyOutcome(url, "这是站内搜索页/列表页，里面只有链接没有答案。请改成抓取搜索结果里的具体详情页（公告正文、新闻正文、词条页）。");
   }
 
   // PDF 走二进制通道 + 文本抽取，否则按 HTML 解析只会得到乱码

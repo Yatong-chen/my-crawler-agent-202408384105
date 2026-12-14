@@ -55,14 +55,16 @@
 - **bing**：优先请求 `cn.bing.com/search?format=rss` 解析 `<item>`，RSS 为空时退回 `li.b_algo` HTML；
 - **so360**：`www.so.com/s`，解析 `li.res-list`，站点名取 `cite`；
 - **duckduckgo**（可选）：`html.duckduckgo.com`，解 `uddg` 跳转参数；
-- **searxng**（可选）：自建实例 JSON API，通过 `SEARXNG_URL` 配置。
+- **searxng**（可选）：自建实例 JSON API，通过 `SEARXNG_URL` 配置；
+- **firecrawl**（可选，配了 `FIRECRAWL_API_KEY` 就自动加入）：走第三方索引（Google 系），权重 1.15，只对原始查询词跑一次以控制额度，本地引擎给不出结果的中文长尾、财报公告类查询主要靠它。
 
 默认启用 `baidu,bing,so360` 三个后端（`SEARCH_BACKENDS` 可改）。百度中文召回最全但最慢，Bing 最快，360 用于补漏与交叉验证：某一条结果被两个以上后端同时命中，说明它更可能是权威页面。
 
 融合分两步：
 
 1. **查询变体**：原句 + 去掉「截止到 / 请问 / 一共 / 是多少」这类词的关键词串，两个变体各跑一遍，提升召回；
-2. **RRF 融合**：`score = Σ weight / (10 + rank)`（权重 baidu 1.05、bing 1.00、so360 0.92），同一结果被多后端命中分数累加，另外给「多后端共识」再加 0.05；URL 与标题两级去重，同一篇文章优先保留真实站点链接而不是搜索跳转链接。
+2. **RRF 融合**：`score = Σ weight / (10 + rank)`（权重 baidu 1.05、bing 1.00、so360 0.92、firecrawl 1.15），同一结果被多后端命中分数累加，另外给「多后端共识」再加 0.05；URL 与标题两级去重，同一篇文章优先保留真实站点链接而不是搜索跳转链接；
+3. **降噪**：字典/字义站（汉典、国学大师等）权重 ×0.3，站点首页 ×0.7，站内搜索页、频道列表页、分页、Google/DDG 跳转壳直接丢掉——这些页面要么没答案，要么抓下来只有链接。
 
 单个后端超时或反爬失败不会影响整体，`BackendReport` 会记录每个后端的命中数和耗时，CLI、`selftest` 与 trace 里都能看到，例如：
 
@@ -156,6 +158,8 @@ $ npm run selftest -- "minimax 2026 中期业绩 上市开支"
 | `HB_MODEL` | `deepseek-chat`（本地）/ `deepseek-flash`（平台） | 模型名 |
 | `SEARCH_BACKENDS` | `baidu,bing,so360` | 启用的搜索后端 |
 | `SEARXNG_URL` | 无 | 自建 SearXNG 实例 |
+| `FIRECRAWL_API_KEY` | 无 | Firecrawl key；配置后自动成为检索后端之一，并作为抓取失败时的兜底通道 |
+| `FIRECRAWL_SEARCH` | 无 | 设为 `0` 可关掉「Firecrawl 参与检索」，只保留它做抓取兜底 |
 | `FETCH_PROXY_TEMPLATE` | 无 | 抓取兜底代理，`{}` 为占位符 |
 | `AGENT_BUDGET_MS` | `48000` | 评测链路的时间预算 |
 | `HTTPS_PROXY` / `HTTP_PROXY` | 无 | 平台预检注入的临时代理；模型请求会自动走它（Node 原生 fetch 不读这个变量，这里用 undici 的 `EnvHttpProxyAgent`） |
