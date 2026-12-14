@@ -7,7 +7,7 @@
  *      模型名默认 deepseek-flash。
  */
 
-import { dim, log } from "./log.ts";
+import { dim, log, yellow } from "./log.ts";
 
 export interface LlmConfig {
   readonly baseUrl: string;
@@ -88,6 +88,8 @@ interface RawChoice {
 
 export class LlmClient {
   readonly config: LlmConfig;
+  /** 网关实际接受的模型名，第一次成功调用后记住。 */
+  private activeModel: string | undefined;
 
   constructor(config: LlmConfig) {
     this.config = config;
@@ -104,36 +106,50 @@ export class LlmClient {
   }
 
   async chat(messages: readonly unknown[], options: ChatOptions = {}): Promise<LlmReply> {
-    if (!this.ready) throw new Error("缺少 API Key（DEEPSEEK_API_KEY 或 --key）");
+    if (!this.ready) throw new Error("缺少 API Key（--key 或 DEEPSEEK_API_KEY）");
 
     const timeoutMs = Math.max(3_000, Math.min(options.timeoutMs ?? this.config.timeoutMs, this.config.timeoutMs));
-    const body: Record<string, unknown> = {
-      model: this.config.model,
+    const base: Record<string, unknown> = {
       messages,
       stream: false,
       temperature: options.temperature ?? 0.2,
     };
     if (options.tools !== undefined && options.tools.length > 0) {
-      body.tools = options.tools;
-      body.tool_choice = options.toolChoice ?? "auto";
+      base.tools = options.tools;
+      base.tool_choice = options.toolChoice ?? "auto";
     }
 
     let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        return await this.once(body, timeoutMs, options.signal);
-      } catch (error) {
-        lastError = error;
-        if (options.signal?.aborted) break;
-        // 只在还有余量时重试一次，避免把时间预算耗在重试上。
-        if (attempt === 0 && timeoutMs > 6_000) {
-          await sleep(500);
-          continue;
+    for (const model of this.candidates()) {
+      const body = { ...base, model };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const reply = await this.once(body, timeoutMs, options.signal);
+          if (model !== this.config.model) log(dim(`  [llm] 网关接受模型 ${model}`));
+          this.activeModel = model;
+          return reply;
+        } catch (error) {
+          lastError = error;
+          if (options.signal?.aborted) break;
+          // 模型名不被网关接受时换成下一个候选，不要浪费时间重试
+          if (isModelRejection(error)) break;
+          // 只在还有余量时重试一次，避免把时间预算耗在重试上。
+          if (attempt === 0 && timeoutMs > 6_000) {
+            await sleep(500);
+            continue;
+          }
+          break;
         }
-        break;
       }
+      if (!isModelRejection(lastError)) break;
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+
+  /** 平台网关对模型名的要求不固定，按候选顺序试，首个成功的记住。 */
+  private candidates(): string[] {
+    const list = [this.activeModel, this.config.model, "deepseek-chat", "deepseek-flash", "gpt-4o-mini"];
+    return [...new Set(list.filter((item): item is string => typeof item === "string" && item.length > 0))];
   }
 
   private async once(body: Record<string, unknown>, timeoutMs: number, external?: AbortSignal): Promise<LlmReply> {
@@ -143,7 +159,8 @@ export class LlmClient {
     const timer = setTimeout(abort, timeoutMs);
 
     try {
-      const response = await fetch(this.endpoint(), {
+      const url = this.endpoint();
+      const init: Record<string, unknown> = {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -151,7 +168,18 @@ export class LlmClient {
         },
         body: JSON.stringify(body),
         signal: controller.signal,
-      });
+      };
+
+      let response: FetchResponse;
+      try {
+        response = await (await resolveFetch(false))(url, init);
+      } catch (error) {
+        // 平台代理用的是临时 CA，Node 没读到 NODE_EXTRA_CA_CERTS 时会报证书错误；
+        // 此时只在“确实走了代理”的前提下放宽校验重试一次。
+        if (!isCertError(error) || proxyUrl() === null) throw error;
+        log(yellow("  [llm] 代理证书未受信任，改用宽松 TLS 重试一次"));
+        response = await (await resolveFetch(true))(url, init);
+      }
 
       if (!response.ok) {
         const detail = await response.text().catch(() => "");
@@ -185,4 +213,84 @@ export class LlmClient {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 模型名不被网关接受（400/404/422 且提到 model）时，换下一个候选模型。 */
+function isModelRejection(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  if (!/HTTP (400|404|422|500)/.test(text)) return false;
+  return /model|模型|not found|invalid/i.test(text);
+}
+
+type FetchResponse = {
+  ok: boolean;
+  status: number;
+  text(): Promise<string>;
+  json(): Promise<unknown>;
+};
+type FetchLike = (input: string, init: Record<string, unknown>) => Promise<FetchResponse>;
+
+const fetchCache = new Map<boolean, Promise<FetchLike>>();
+
+function proxyUrl(): string | null {
+  if (process.env.LLM_NO_PROXY === "1") return null;
+  const value = process.env.HTTPS_PROXY ?? process.env.https_proxy
+    ?? process.env.HTTP_PROXY ?? process.env.http_proxy ?? "";
+  return value.trim().length > 0 ? value.trim() : null;
+}
+
+/**
+ * 评测平台把模型网关放在带认证的临时代理后面，并要求 Agent 通过代理访问。
+ * Node 自带的 fetch 不读 HTTP(S)_PROXY，所以这里用 undici 的 EnvHttpProxyAgent 走代理；
+ * 没有配置代理（本地开发）时直接用全局 fetch。
+ */
+function resolveFetch(insecure: boolean): Promise<FetchLike> {
+  const cached = fetchCache.get(insecure);
+  if (cached !== undefined) return cached;
+
+  const pending = (async (): Promise<FetchLike> => {
+    const proxy = proxyUrl();
+    if (proxy === null) return globalThis.fetch as unknown as FetchLike;
+
+    try {
+      const undici = await import("undici");
+      const relaxed = insecure || process.env.LLM_INSECURE === "1";
+      const agent = new undici.EnvHttpProxyAgent(
+        relaxed
+          ? { requestTls: { rejectUnauthorized: false }, proxyTls: { rejectUnauthorized: false } }
+          : {},
+      );
+      log(dim(`  [llm] 经代理访问模型网关 ${maskProxy(proxy)}${relaxed ? "（宽松 TLS）" : ""}`));
+      const proxied = undici.fetch as unknown as (
+        input: string,
+        init: Record<string, unknown>,
+      ) => Promise<unknown>;
+      return ((input: string, init: Record<string, unknown>) =>
+        proxied(input, { ...init, dispatcher: agent })) as unknown as FetchLike;
+    } catch (error) {
+      log(yellow(`  [llm] 代理初始化失败，退回直连：${String(error)}`));
+      return globalThis.fetch as unknown as FetchLike;
+    }
+  })();
+
+  fetchCache.set(insecure, pending);
+  return pending;
+}
+
+/** 代理证书不受信任的典型报错。 */
+function isCertError(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.message} ${String(error.cause ?? "")}` : String(error);
+  return /certificate|self.signed|unable to (get|verify)|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS/i.test(text);
+}
+
+/** 日志里不打印代理凭据。 */
+function maskProxy(proxy: string): string {
+  try {
+    const url = new URL(proxy);
+    if (url.username.length > 0) url.username = "***";
+    if (url.password.length > 0) url.password = "***";
+    return url.toString();
+  } catch {
+    return "***";
+  }
 }

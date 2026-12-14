@@ -158,6 +158,9 @@ $ npm run selftest -- "minimax 2026 中期业绩 上市开支"
 | `SEARXNG_URL` | 无 | 自建 SearXNG 实例 |
 | `FETCH_PROXY_TEMPLATE` | 无 | 抓取兜底代理，`{}` 为占位符 |
 | `AGENT_BUDGET_MS` | `48000` | 评测链路的时间预算 |
+| `HTTPS_PROXY` / `HTTP_PROXY` | 无 | 平台预检注入的临时代理；模型请求会自动走它（Node 原生 fetch 不读这个变量，这里用 undici 的 `EnvHttpProxyAgent`） |
+| `LLM_NO_PROXY` | 无 | 设为 `1` 可强制模型请求直连（默认走代理） |
+| `LLM_INSECURE` | 无 | 设为 `1` 时放宽代理证书校验；默认只在证书确实校验失败时才自动降级重试一次 |
 
 ## 七、已知限制与后续计划
 
