@@ -19,7 +19,8 @@ import { browserHeaders, dateFrom, hostOf, normalizeUrl, requestText } from "./h
 
 const SEARCH_TIMEOUT_MS = 9_000;
 const RRF_K = 10;
-const SNIPPET_LIMIT = 200;
+// 摘要给足，很多时候答案（数字、日期、人名）就在摘要里，不必再抓正文
+const SNIPPET_LIMIT = 320;
 
 interface Backend {
   readonly name: string;
