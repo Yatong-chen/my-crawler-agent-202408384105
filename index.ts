@@ -20,12 +20,15 @@ import { LlmClient, resolveLlmConfig } from "./core/llm.ts";
 import { bold, cyan, dim, green, log, red, yellow } from "./core/log.ts";
 import type { Citation } from "./core/types.ts";
 import { createTools } from "./tools/index.ts";
+import { firecrawlSummary } from "./tools/firecrawl.ts";
+import { searchMode } from "./tools/web-search.ts";
 
 loadEnv({ path: fileURLToPath(new URL("./.env", import.meta.url)), quiet: true });
 
 const EXIT_COMMANDS = new Set(["/exit", "/quit", "exit", "quit", "q"]);
 const CLEAR_COMMANDS = new Set(["/clear", "clear"]);
 const HELP_COMMANDS = new Set(["/help", "help", "?"]);
+const STATS_COMMANDS = new Set(["/stats", "stats"]);
 const MAX_HISTORY_MESSAGES = 16;
 const INTERACTIVE_BUDGET_MS = 90_000;
 
@@ -35,8 +38,8 @@ function printBanner(): void {
   if (process.stdout.isTTY) console.clear();
   log();
   log(`${cyan("◆")} ${bold("MY CRAWLER AGENT")} ${dim("· 多后端搜索 + 正文抓取")}`);
-  log(dim(`  工具: web_search（百度 / Bing / 360 融合）· web_fetch（正文提取）`));
-  log(dim(`  /help 帮助 · /clear 清空上下文 · /exit 退出`));
+  log(dim(`  工具: web_search（百度 / Bing / 360 融合，本地结果不足才补 Firecrawl）· web_fetch（正文提取）`));
+  log(dim(`  /help 帮助 · /stats 额度用量 · /clear 清空上下文 · /exit 退出`));
   log(dim(`  ${"─".repeat(56)}`));
   log();
 }
@@ -45,7 +48,17 @@ function printHelp(): void {
   log(`${cyan("◆")} ${bold("使用说明")}`);
   log(`  直接输入问题，Agent 会自动检索、抓取网页再回答。`);
   log(`  想看抓取细节，可输入网址，例如：https://www.gov.cn/yaowen/liebiao/`);
-  log(dim(`  命令: /help · /clear · /exit`));
+  log(dim(`  命令: /help · /stats · /clear · /exit`));
+  log();
+}
+
+/** 额度是 v2/v3 的硬约束，这里随时能看“这一轮花了多少、花在哪”。 */
+function printStats(): void {
+  log(`${cyan("◆")} ${bold("运行状态")}`);
+  log(`  搜索模式: ${searchMode()}`);
+  log(`  本地后端: ${process.env.SEARCH_BACKENDS ?? "baidu,bing,so360"}`);
+  log(`  ${firecrawlSummary()}`);
+  log(dim(`  状态文件: ${process.env.FIRECRAWL_STATE_PATH ?? ".firecrawl-state.json"}（可删，删了就是清缓存+清当日计数）`));
   log();
 }
 
@@ -129,6 +142,10 @@ async function main(): Promise<void> {
     }
     if (HELP_COMMANDS.has(question.toLowerCase())) {
       printHelp();
+      continue;
+    }
+    if (STATS_COMMANDS.has(question.toLowerCase())) {
+      printStats();
       continue;
     }
 

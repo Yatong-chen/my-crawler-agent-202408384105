@@ -23,7 +23,7 @@ import {
   requestText,
 } from "./http.ts";
 import { extractPdfText } from "./pdf.ts";
-import { firecrawlScrape, hasFirecrawl, markdownToText } from "./firecrawl.ts";
+import { firecrawlMode, firecrawlScrape, hasFirecrawl, markdownToText } from "./firecrawl.ts";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_CHARS = 3_000;
@@ -68,8 +68,11 @@ function isLoginWall(url: string): boolean {
 }
 
 /**
- * 站内搜索页 / 列表页 / 分页：这些页面只有一堆链接，没有答案，
- * 抓下来纯浪费时间和额度，直接提示模型去抓具体的详情页。
+ * 站内搜索页：这些页面只有一堆链接，没有答案，抓下来纯浪费时间和额度，
+ * 直接提示模型去抓具体的详情页。
+ *
+ * 注意：栏目列表页（/list、/page/2）不再拦截——统计条数、列出某时间段全部
+ * 通知这类题，答案就在列表页本身，结构抽取会把它整理成“日期 + 标题 + 链接”。
  */
 const SEARCH_PAGE_PATTERNS: readonly RegExp[] = [
   /\/search(?:[/?#]|$)/i,
@@ -77,9 +80,32 @@ const SEARCH_PAGE_PATTERNS: readonly RegExp[] = [
   /\/so\?/i,
   /\/s\?[^#]*\bq=/i,
   /[?&](?:q|query|keyword|kw|wd|searchword)=/i,
-  /\/list(?:[/?#]|$)/i,
-  /\/page\/\d+/i,
 ];
+
+/** 列表页里的一条：标题 + 绝对链接 + 容器里的日期（有就带上）。 */
+export interface ListItem {
+  readonly title: string;
+  readonly url: string;
+  readonly date: string | null;
+}
+
+/** 分页链接：label 是页面上的文字（下一页/尾页/2），url 是绝对地址。 */
+export interface PaginationLink {
+  readonly label: string;
+  readonly url: string;
+}
+
+/** 页面结构：列表项、分页线索、文献元数据。用来支撑“数条数/查作者/翻页”这类题。 */
+export interface PageStructure {
+  readonly items: readonly ListItem[];
+  /** 页面上指向栏目的入口（院系首页 → “本科生通知”这类），用来换到真正的列表页。 */
+  readonly sections: readonly ListItem[];
+  readonly nextPage: string | null;
+  readonly pagination: readonly PaginationLink[];
+  readonly links: number;
+  readonly citationTitle: string | null;
+  readonly citationAuthors: readonly string[];
+}
 
 function isSearchPage(url: string): boolean {
   try {
@@ -100,6 +126,8 @@ export interface FetchOutcome {
   readonly text: string;
   readonly chars: number;
   readonly via: "direct" | "firecrawl" | "proxy" | "none";
+  /** 页面结构（列表项/分页/文献元数据），列表页与论文页才有内容。 */
+  readonly structure?: PageStructure;
   readonly error?: string;
 }
 
@@ -175,7 +203,10 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
 
     const body = decodeBody(response.buffer, response.contentType);
     const extracted = extract(body, response.finalUrl);
-    if (extracted.text.length < 120) {
+    // 栏目列表页的段落正文常常只有一百来字，但列表项才是真正的内容：
+    // 只要抽到成规模的列表结构，就不算“正文过短”
+    const hasList = extracted.structure.items.length >= 5;
+    if (extracted.text.length < 120 && !hasList) {
       const rescued = await rescue(url, maxChars, options);
       if (rescued !== null) return rescued;
       return {
@@ -196,6 +227,7 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
       text: truncate(extracted.text, maxChars),
       chars: extracted.text.length,
       via: "direct",
+      structure: extracted.structure,
     };
   } catch (error) {
     const rescued = await rescue(url, maxChars, options);
@@ -209,14 +241,17 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
  *   1. Firecrawl 渲染（对付 403 / JS 空壳最有效，需要 FIRECRAWL_API_KEY）
  *   2. 可选的第三方阅读器（FETCH_PROXY_TEMPLATE）
  * 都没配/都失败返回 null，由调用方给出可读失败原因。
+ *
+ * 额度控制全部收在 firecrawlScrape 内部：模式为 off、超过单题/单日上限、或已熔断时，
+ * 它会立刻返回失败原因而不发请求，所以这里的调用不会偷偷烧额度。
  */
 async function rescue(
   url: string,
   maxChars: number,
   options: FetchOptions,
 ): Promise<FetchOutcome | null> {
-  if (hasFirecrawl()) {
-    const scraped = await firecrawlScrape(url, 15_000);
+  if (hasFirecrawl() && firecrawlMode() !== "off") {
+    const scraped = await firecrawlScrape(url, 12_000);
     if (scraped.ok) {
       const text = markdownToText(scraped.markdown);
       if (text.length >= 120) {
@@ -355,11 +390,15 @@ interface Extracted {
   readonly title: string;
   readonly publishedAt: string | null;
   readonly text: string;
+  readonly structure: PageStructure;
 }
 
-/** 从 HTML 里抽标题、时间、正文。 */
+/** 从 HTML 里抽标题、时间、正文，以及列表/文献结构。 */
 export function extract(html: string, finalUrl: string): Extracted {
   const $ = cheerio.load(html);
+
+  // 结构要在去噪之前抽：列表项常和导航混在同一个容器里，但只在去噪后才抽会丢掉分页链接
+  const structure = extractStructure($, finalUrl);
 
   const publishedAt = $('meta[property="article:published_time"]').attr("content")
     ?? $('meta[name="pubdate"]').attr("content")
@@ -400,7 +439,185 @@ export function extract(html: string, finalUrl: string): Extracted {
     if (fallback.length > best.length) best = fallback;
   }
 
-  return { title, publishedAt, text: best };
+  return { title, publishedAt, text: best, structure };
+}
+
+// ---------------------------------------------------------------- 页面结构抽取
+
+/**
+ * 抽列表结构与文献元数据。判据只跟页面本身的形状有关，跟题目无关：
+ *   - 链接要有像标题的文字（6~120 字），
+ *   - 要么所在容器里带日期，要么同一父节点下还排着 ≥4 个同类条目
+ *     （这两条合起来能把导航栏、友情链接滤掉，留下真正的栏目列表）。
+ * 论文页额外读 citation_* / DC.creator 这些标准 meta，直接给作者与标题。
+ */
+export function extractStructure($: cheerio.CheerioAPI, finalUrl: string): PageStructure {
+  const items: ListItem[] = [];
+  const sections: ListItem[] = [];
+  const seen = new Set<string>();
+  const pagination: PaginationLink[] = [];
+  const paginationSeen = new Set<string>();
+  let links = 0;
+  let nextPage: string | null = null;
+
+  $("a[href]").each((_, element) => {
+    const node = $(element);
+    if (node.closest("nav,header").length > 0) return;
+
+    const href = (node.attr("href") ?? "").trim();
+    if (href.length === 0 || href.startsWith("#") || /^(javascript|mailto|tel):/i.test(href)) return;
+
+    let absolute = "";
+    try {
+      absolute = new URL(href, finalUrl).toString();
+    } catch {
+      return;
+    }
+    if (!/^https?:/i.test(absolute)) return;
+    links += 1;
+
+    const text = node.text().replace(/\s+/g, " ").trim();
+
+    // 分页：锚文本是“下一页/尾页/2/3”，且链接像翻页地址或缩在翻页容器里
+    const pagerLabel = text.replace(/[>»›＜<＜\s]+/g, "");
+    const inPager = node.closest("[class*=page], [class*=pager], [class*=paginate], [class*=turn]").length > 0;
+    if (pagination.length < 8 && isPagerLink(pagerLabel, absolute, inPager) && !paginationSeen.has(absolute)) {
+      paginationSeen.add(absolute);
+      pagination.push({ label: pagerLabel.slice(0, 12), url: absolute });
+      if (nextPage === null && /^(下一页|下页|next)/i.test(pagerLabel)) nextPage = absolute;
+    }
+
+    if (text.length < 6 || text.length > 120) return;
+    if (seen.has(absolute)) return;
+
+    // 栏目入口：院系首页上的“本科生通知”“通知公告”这类链接。
+    // 它们不算列表条目（没有日期、不是一篇文章），但正是换到列表页的入口。
+    const isColumn = /\/(?:list|index)\.(?:htm|html|jsp|php)$/i.test(absolute);
+    if (isColumn) {
+      if (sections.length < 12 && text.length <= 30) sections.push({ title: text, url: absolute, date: null });
+      return;
+    }
+    if (/^https?:\/\/[^/]+\/?$/i.test(absolute)) return;
+
+    const container = node.closest("li,tr,dd,dl,div,section,article");
+    const containerText = container.text().replace(/\s+/g, " ").trim();
+    // 容器里字太多说明这是正文段落里的一条链接，不是列表项
+    if (containerText.length > 400) return;
+
+    const date = dateFrom(containerText);
+    const siblings = container.parent().children("li,tr,dd,div,section").length;
+    if (date === null && siblings < 4) return;
+
+    seen.add(absolute);
+    items.push({ title: text, url: absolute, date });
+  });
+
+  const citationTitle = firstMeta($, ["citation_title", "DC.title", "DC.Title"]);
+  const citationAuthors = uniqueMeta($, [
+    "citation_author", "DC.creator", "DC.Creator", "author", "article:author",
+  ]);
+
+  // 带日期的条目够多时，说明这是一张真正的列表：只留带日期的，
+  // 把同一页里混进来的导航链接、栏目入口甩掉，免得模型数错条数
+  const dated = items.filter((item) => item.date !== null);
+  const kept = dated.length >= 5 ? dated : items;
+
+  return {
+    items: kept.slice(0, 40),
+    sections: sections.slice(0, 12),
+    nextPage,
+    pagination,
+    links,
+    citationTitle,
+    citationAuthors,
+  };
+}
+
+/** 翻页链接：锚文本是页码/翻页词，且地址像翻页，或者缩在翻页容器里。 */
+function isPagerLink(text: string, absolute: string, inPager: boolean): boolean {
+  if (!/^(首页|上一页|上页|下一页|下页|尾页|末页|next|prev|first|last|\d{1,4})$/i.test(text)) return false;
+  if (/(?:[?&]page=\d+|\/(?:list|index|page)\d*\.(?:htm|html|jsp|php)$)/i.test(absolute)) return true;
+  return inPager;
+}
+
+function firstMeta($: cheerio.CheerioAPI, names: readonly string[]): string | null {
+  for (const name of names) {
+    const value = $(`meta[name="${name}"], meta[property="${name}"]`).first().attr("content");
+    const text = (value ?? "").trim();
+    if (text.length > 0) return text.slice(0, 200);
+  }
+  return null;
+}
+
+function uniqueMeta($: cheerio.CheerioAPI, names: readonly string[]): string[] {
+  const values: string[] = [];
+  for (const name of names) {
+    $(`meta[name="${name}"], meta[property="${name}"]`).each((_, element) => {
+      const text = ($(element).attr("content") ?? "").trim();
+      if (text.length === 0 || text.length > 60) return;
+      values.push(text);
+    });
+  }
+  return [...new Set(values)].slice(0, 8);
+}
+
+/**
+ * 把结构渲染成给模型看的文本。
+ * 列表页给出「日期 | 标题 | 链接」，模型才能按时间范围逐条数清楚、必要时再打开详情页。
+ */
+export function renderStructure(structure: PageStructure): string {
+  const lines: string[] = [];
+
+  const knownTitle = structure.citationTitle !== null && structure.citationTitle.length > 0;
+  if (knownTitle || structure.citationAuthors.length > 0) {
+    const parts: string[] = [];
+    if (knownTitle) parts.push(`题名: ${structure.citationTitle ?? ""}`);
+    if (structure.citationAuthors.length > 0) parts.push(`作者: ${structure.citationAuthors.join("、")}`);
+    lines.push(`文献元数据: ${parts.join("｜")}`);
+  }
+
+  if (structure.items.length >= 5) {
+    const withDate = structure.items.filter((item) => item.date !== null).length;
+    const range = dateRange(structure.items);
+    lines.push(
+      `列表结构: ${structure.items.length} 条带标题的链接，其中 ${withDate} 条带日期`
+      + (range.length > 0 ? `（本页日期范围 ${range}）` : "")
+      + (structure.nextPage !== null ? "；页面里有“下一页”" : ""),
+    );
+    for (const item of structure.items.slice(0, 20)) {
+      lines.push(`· ${item.date ?? "无日期"} | ${item.title.slice(0, 50)} | ${item.url.slice(0, 110)}`);
+    }
+  }
+
+  if (structure.pagination.length > 0) {
+    const links = structure.pagination
+      .map((item) => `${item.label} → ${item.url.slice(0, 110)}`)
+      .join(" | ");
+    lines.push(`分页线索: ${links}`);
+  } else if (structure.nextPage !== null) {
+    lines.push(`分页线索: ${structure.nextPage.slice(0, 140)}`);
+  }
+
+  if (structure.sections.length > 0) {
+    const entries = structure.sections
+      .map((item) => `${item.title.slice(0, 20)} → ${item.url.slice(0, 100)}`)
+      .join("；");
+    lines.push(`栏目入口: ${entries}`);
+  }
+
+  return lines.join("\n");
+}
+
+/** 本页条目的日期跨度，用来判断“要不要往回翻很多页”。 */
+function dateRange(items: readonly ListItem[]): string {
+  const dates = items
+    .map((item) => item.date)
+    .filter((date): date is string => date !== null)
+    .sort();
+  if (dates.length === 0) return "";
+  const first = dates[0];
+  const last = dates[dates.length - 1];
+  return first === last ? first : `${last} ~ ${first}`;
 }
 
 /** 逐行清洗：压空白、去空行、去掉版权/导航之类的模板行。 */
@@ -454,7 +671,7 @@ function describe(error: unknown): string {
 
 export const webFetchTool: ToolDefinition = {
   name: "web_fetch",
-  description: "抓取指定网页或 PDF 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、时间与正文片段。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。",
+  description: "抓取指定网页或 PDF 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、时间、正文片段；如果页面是栏目列表页，还会整理出「日期 | 标题 | 链接」列表和下一页线索；如果是论文/文献页，会额外给出题名与作者（citation_* 元数据）。统计条数、按时间段清点通知、查论文作者时都应打开列表页或论文页，不要只看检索摘要。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。",
   parameters: {
     type: "object",
     properties: {
@@ -495,8 +712,19 @@ export const webFetchTool: ToolDefinition = {
       `正文长度: ${page.chars} 字`,
     ].join("\n");
 
+    const structureText = page.structure === undefined ? "" : renderStructure(page.structure);
+    const itemCount = page.structure?.items.length ?? 0;
+    // 列表页的正文往往只是栏目说明，把结构放前面、正文砍短，省 token
+    const bodyLimit = itemCount >= 8 ? 1_200 : maxChars;
+    const body = page.text.length > bodyLimit
+      ? `${page.text.slice(0, bodyLimit)}\n…（正文已截断，共 ${page.chars} 字）`
+      : page.text;
+    const text = structureText.length > 0
+      ? `${header}\n\n${structureText}\n\n正文:\n${body}`
+      : `${header}\n\n${body}`;
+
     return {
-      text: `${header}\n\n${page.text}`,
+      text,
       citations: [{
         title: page.title,
         url: page.finalUrl,
@@ -504,7 +732,14 @@ export const webFetchTool: ToolDefinition = {
         snippet: page.text.slice(0, 160),
         publishedAt: page.publishedAt,
       }],
-      meta: { ok: true, status: page.status, chars: page.chars, via: page.via },
+      meta: {
+        ok: true,
+        status: page.status,
+        chars: page.chars,
+        via: page.via,
+        items: itemCount,
+        nextPage: page.structure?.nextPage ?? null,
+      },
     };
   },
 };

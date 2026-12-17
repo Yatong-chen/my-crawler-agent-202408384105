@@ -16,10 +16,13 @@ import * as cheerio from "cheerio";
 import { dim, log } from "../core/log.ts";
 import type { Citation, SearchHit, ToolDefinition } from "../core/types.ts";
 import { browserHeaders, dateFrom, hostOf, normalizeUrl, requestText } from "./http.ts";
-import { firecrawlSearch, hasFirecrawl } from "./firecrawl.ts";
+import { firecrawlMode, firecrawlSearch, hasFirecrawl } from "./firecrawl.ts";
+import type { FirecrawlHit } from "./firecrawl.ts";
 
 const SEARCH_TIMEOUT_MS = 9_000;
 const RRF_K = 10;
+/** Firecrawl 走第三方索引，命中质量稳定，融合时给略高的权重。 */
+const FIRECRAWL_WEIGHT = 1.15;
 // 摘要给足，很多时候答案（数字、日期、人名）就在摘要里，不必再抓正文
 const SNIPPET_LIMIT = 320;
 
@@ -56,6 +59,29 @@ function stripTags(html: string): string {
   return cheerio.load(`<div>${html}</div>`)("div").text().replace(/\s+/g, " ").trim();
 }
 
+// ---------------------------------------------------------------- 风控识别
+
+/**
+ * 机房 IP 访问中文搜索引擎时，经常被跳到验证码页（百度 seccaptcha、360 qcaptcha）。
+ * 这类响应 HTTP 状态是 200，但页面里一条结果都没有；如果当成“正常返回 0 条”，
+ * 后端状态会显示成功，按需补检索也不会触发。所以这里显式识别并判失败。
+ */
+const BLOCK_PATTERN = /百度安全验证|wappass\.baidu\.com|seccaptcha|ds_svcp\.html|qcaptcha|请输入验证码|访问过于频繁|网络不给力|unusual traffic|are you a robot|verify you are (a )?human/i;
+const BLOCK_HOST = /(^|\.)(captcha|seccaptcha|verify)\.|bioc-static\.cdn\.bcebos\.com$|qcaptcha\.so\.com$/i;
+
+function assertNotBlocked(name: string, finalUrl: string, body: string): void {
+  const host = hostOf(finalUrl) ?? "";
+  if (BLOCK_HOST.test(host) || BLOCK_PATTERN.test(body)) {
+    throw new Error(`${name} 返回验证码/风控页（机房 IP 常见），本次跳过`);
+  }
+}
+
+/** 解析到 0 条同样算失败：报告里要能看出“这个后端这次没给出结果”。 */
+function requireHits(name: string, hits: readonly Citation[]): Citation[] {
+  if (hits.length === 0) throw new Error(`${name} 未解析到结果（被风控或页面结构变化）`);
+  return [...hits];
+}
+
 // ---------------------------------------------------------------- Bing
 
 /**
@@ -88,12 +114,13 @@ async function searchBingRss(
   if (chinese) params.set("setlang", "zh-CN");
   else params.set("mkt", "en-US");
 
-  const { status, body } = await requestText(`${endpoint}?${params.toString()}`, {
+  const { status, body, finalUrl } = await requestText(`${endpoint}?${params.toString()}`, {
     timeoutMs,
     signal,
     headers: browserHeaders(),
   });
   if (status !== 200) throw new Error(`HTTP ${status}`);
+  assertNotBlocked("bing", finalUrl, body);
 
   const $ = cheerio.load(body, { xmlMode: true });
   const items: Citation[] = [];
@@ -115,7 +142,7 @@ async function searchBingRss(
     });
   });
 
-  return items;
+  return requireHits("bing", items);
 }
 
 async function searchBingHtml(
@@ -162,7 +189,7 @@ async function searchBingHtml(
     });
   });
 
-  return items;
+  return requireHits("bing(html)", items);
 }
 
 // ---------------------------------------------------------------- 360
@@ -172,12 +199,13 @@ const so360: Backend = {
   weight: 0.92,
   async run(query, limit, timeoutMs, signal) {
     const params = new URLSearchParams({ q: query, pn: "1" });
-    const { status, body } = await requestText(`https://www.so.com/s?${params.toString()}`, {
+    const { status, body, finalUrl } = await requestText(`https://www.so.com/s?${params.toString()}`, {
       timeoutMs,
       signal,
       headers: browserHeaders({ Referer: "https://www.so.com/" }),
     });
     if (status !== 200) throw new Error(`HTTP ${status}`);
+    assertNotBlocked("so360", finalUrl, body);
 
     const $ = cheerio.load(body);
     const items: Citation[] = [];
@@ -202,7 +230,7 @@ const so360: Backend = {
       });
     });
 
-    return items;
+    return requireHits("so360", items);
   },
 };
 
@@ -217,15 +245,13 @@ const baidu: Backend = {
   weight: 1.05,
   async run(query, limit, timeoutMs, signal) {
     const params = new URLSearchParams({ wd: query, rn: "20" });
-    const { status, body } = await requestText(`https://www.baidu.com/s?${params.toString()}`, {
+    const { status, body, finalUrl } = await requestText(`https://www.baidu.com/s?${params.toString()}`, {
       timeoutMs,
       signal,
       headers: browserHeaders({ Referer: "https://www.baidu.com/" }),
     });
     if (status !== 200) throw new Error(`HTTP ${status}`);
-    if (body.includes("百度安全验证") || body.includes("wappass.baidu.com")) {
-      throw new Error("触发百度安全验证，稍后重试");
-    }
+    assertNotBlocked("baidu", finalUrl, body);
 
     const $ = cheerio.load(body);
     const items: Citation[] = [];
@@ -267,7 +293,7 @@ const baidu: Backend = {
       });
     });
 
-    return items;
+    return requireHits("baidu", items);
   },
 };
 
@@ -278,12 +304,13 @@ const duckduckgo: Backend = {
   weight: 0.8,
   async run(query, limit, timeoutMs, signal) {
     const params = new URLSearchParams({ q: query, kl: "cn-zh" });
-    const { status, body } = await requestText(`https://html.duckduckgo.com/html/?${params.toString()}`, {
+    const { status, body, finalUrl } = await requestText(`https://html.duckduckgo.com/html/?${params.toString()}`, {
       timeoutMs,
       signal,
       headers: browserHeaders(),
     });
     if (status !== 200) throw new Error(`HTTP ${status}`);
+    assertNotBlocked("duckduckgo", finalUrl, body);
 
     const $ = cheerio.load(body);
     const items: Citation[] = [];
@@ -308,7 +335,7 @@ const duckduckgo: Backend = {
       });
     });
 
-    return items;
+    return requireHits("duckduckgo", items);
   },
 };
 
@@ -346,79 +373,70 @@ const searxng: Backend = {
       });
     }
 
-    return items;
+    return requireHits("searxng", items);
   },
 };
 
-/**
- * Firecrawl 搜索：走第三方索引（Google 系），中文长尾、财报公告这类
- * 本地引擎经常给不出结果的查询，它能直接命中正文摘要。
- * 未配置 key 时后端列表里不会出现它；FIRECRAWL_SEARCH=0 可关闭。
- * 只对原始查询词跑一次（不跑变体），控制额度消耗。
- */
+/** Firecrawl 命中 → 统一的 Citation 形态（并行模式与按需补充共用）。 */
+function firecrawlCitations(hits: readonly FirecrawlHit[]): Citation[] {
+  return hits.map((hit) => ({
+    title: hit.title.length > 0 ? hit.title : hit.url,
+    url: hit.url,
+    siteName: hostOf(hit.url),
+    snippet: clip(hit.snippet),
+    publishedAt: dateFrom(`${hit.title} ${hit.snippet}`),
+  }));
+}
+
+/** 只在 parallel 模式下作为普通后端参与融合，且只跑原始查询词（控制额度）。 */
 const firecrawl: Backend = {
   name: "firecrawl",
-  weight: 1.15,
+  weight: FIRECRAWL_WEIGHT,
   onlyPrimaryVariant: true,
   async run(query, limit, timeoutMs) {
     const result = await firecrawlSearch(query, Math.max(limit, 8), Math.min(timeoutMs, 12_000));
     if (!result.ok) throw new Error(result.error ?? "firecrawl 搜索失败");
-    return result.hits.map((hit) => ({
-      title: hit.title.length > 0 ? hit.title : hit.url,
-      url: hit.url,
-      siteName: hostOf(hit.url),
-      snippet: clip(hit.snippet),
-      publishedAt: dateFrom(`${hit.title} ${hit.snippet}`),
-    }));
+    return firecrawlCitations(result.hits);
   },
 };
 
-const ALL_BACKENDS: Readonly<Record<string, Backend>> = { baidu, bing, so360, duckduckgo, searxng, firecrawl };
+/** 自研本地后端；Firecrawl 需要显式配置才参与，见 searchMode()。 */
+const LOCAL_BACKENDS: Readonly<Record<string, Backend>> = { baidu, bing, so360, duckduckgo, searxng };
 
-/** 读取 SEARCH_BACKENDS（逗号分隔），默认 baidu + bing + so360；配了 Firecrawl key 就自动带上它。 */
+/**
+ * 读取 SEARCH_BACKENDS（逗号分隔），默认 baidu + bing + so360。
+ * Firecrawl 不再因为“配了 key”就无条件并跑——是并行还是按需补充，由 FIRECRAWL_SEARCH_MODE 决定，
+ * 避免不管题目难不难都先烧一次额度。
+ */
 export function enabledBackends(): Backend[] {
-  const raw = (process.env.SEARCH_BACKENDS ?? "baidu,bing,so360")
+  const names = (process.env.SEARCH_BACKENDS ?? "baidu,bing,so360")
     .split(",")
     .map((name) => name.trim().toLowerCase())
     .filter((name) => name.length > 0);
 
-  const picked = raw
-    .map((name) => ALL_BACKENDS[name])
+  const picked = names
+    .map((name) => LOCAL_BACKENDS[name] ?? (name === "firecrawl" ? firecrawl : undefined))
     .filter((backend): backend is Backend => backend !== undefined);
 
-  const base = picked.length > 0 ? picked : [baidu, bing, so360];
-  const withFirecrawl =
-    hasFirecrawl() && process.env.FIRECRAWL_SEARCH !== "0" && !base.some((item) => item.name === "firecrawl")
-      ? [...base, firecrawl]
-      : base;
-  return withFirecrawl;
+  return picked.length > 0 ? picked : [baidu, bing, so360];
 }
 
-/** 题型识别：不同题型适合的检索补充词不一样，这里只做“通用题型 → 补充词”，不绑定任何具体题目。 */
-const PATTERNS = {
-  /** 数量/金额/比例类，答案是一个精确值 */
-  numeric: /多少|几个|几家|几次|数量|总数|金额|开支|收入|营收|利润|亏损|市值|占比|比例|增长率|单价|费用/,
-  /** 财报/业绩/招股书，答案多数躺在 PDF 公告里 */
-  finance: /财报|年报|季报|中期业绩|业绩|营收|净利|招股书|上市|公告|财报|财年/,
-  /** 溯源类：先找“谁说的”，再查这个人的属性 */
-  attribution: /提出|最早|出处|来源|谁说的|创始人|发明|首先|创始人|首创/,
-  /** 人物属性类 */
-  person: /学历|毕业|院校|出生|年龄|籍贯|职务|简历|经历/,
-} as const;
-
-function supplementFor(query: string): string[] {
-  const extras: string[] = [];
-  if (PATTERNS.finance.test(query)) extras.push("公告 pdf");
-  if (PATTERNS.attribution.test(query)) extras.push("是谁 出处");
-  if (PATTERNS.person.test(query) && PATTERNS.attribution.test(query)) extras.push("个人资料");
-  if (extras.length === 0 && PATTERNS.numeric.test(query)) extras.push("数据 统计");
-  return extras;
+/** 生效的检索模式：没 key / 关掉了 → off；显式列了 firecrawl → 并行；否则按需补一次。 */
+export function searchMode(backends: readonly Backend[] = enabledBackends()): "off" | "on_demand" | "parallel" {
+  if (!hasFirecrawl()) return "off";
+  const mode = firecrawlMode();
+  if (mode === "off") return "off";
+  if (mode === "parallel" || backends.some((backend) => backend.name === "firecrawl")) return "parallel";
+  return "on_demand";
 }
 
 /**
- * 查询变体：原句 + 去掉疑问/客套词后的关键词串 + 一个按题型补充的检索式。
- * 中文问法经常带“截止到…、一共、是多少”，直接搜会稀释关键词；
- * 财报类补“公告 pdf”、溯源类补“是谁 出处”，能显著提高召回质量。
+ * 查询变体：原句 + 去掉疑问/客套词后的关键词串。
+ * 这里只做与题目内容无关的机械处理：中文问法常带“截止到…、一共、是多少”，直接搜会稀释关键词，
+ * 去掉这些词是为了让检索词更“干净”。
+ *
+ * 注意：这里**不按题型追加**“公告 pdf”“是谁 出处”“个人资料”这类补词。
+ * 补什么、换什么角度，是模型看完结果后的判断，代码不该替它决定。
  */
 export function variantQueries(query: string): string[] {
   const base = query.trim();
@@ -428,13 +446,7 @@ export function variantQueries(query: string): string[] {
     .replace(/[？?！!。，,、\s]+/g, " ")
     .trim();
   if (stripped.length >= 4 && stripped !== base) list.push(stripped);
-
-  const seed = stripped.length >= 4 ? stripped : base;
-  for (const extra of supplementFor(base)) {
-    const variant = `${seed} ${extra}`.trim();
-    if (!list.includes(variant)) list.push(variant);
-  }
-  return list.slice(0, 3);
+  return list.slice(0, 2);
 }
 
 /** 检索里没有信息量的词，留着只会让相关性打分失真。 */
@@ -606,13 +618,28 @@ export interface MultiSearchOptions {
   readonly useCache?: boolean;
 }
 
-/** 多后端并行检索 + 融合。 */
+/**
+ * 本地结果够不够用？不够才值得花一次 Firecrawl 额度。
+ * 判定只跟“结果数量/后端成败”有关，不涉及题目类型。
+ */
+function needsSupplement(
+  localHits: number,
+  fused: readonly SearchHit[],
+  reports: ReadonlyMap<string, { readonly ok: boolean }>,
+): boolean {
+  if (localHits === 0) return true;
+  if (reports.size > 0 && [...reports.values()].every((item) => !item.ok)) return true;
+  return fused.length < 3;
+}
+
+/** 多后端并行检索 + 融合；Firecrawl 按 FIRECRAWL_SEARCH_MODE 决定是否参与。 */
 export async function multiSearch(query: string, options: MultiSearchOptions = {}): Promise<SearchReport> {
   const limit = options.limit ?? 8;
   const timeoutMs = options.timeoutMs ?? SEARCH_TIMEOUT_MS;
   const queries = variantQueries(query);
   const backends = enabledBackends();
-  const cacheKey = `${queries.join("|")}::${limit}::${backends.map((backend) => backend.name).join(",")}`;
+  const mode = searchMode(backends);
+  const cacheKey = `${queries.join("|")}::${limit}::${backends.map((backend) => backend.name).join(",")}::${mode}`;
 
   if (options.useCache !== false) {
     const cached = cache.get(cacheKey);
@@ -656,8 +683,28 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
     });
   }
 
-  // 本地后端全挂时不再单独补 Firecrawl：它已经是常规后端之一
-  const hits = fuse(contributions, limit, query);
+  let hits = fuse(contributions, limit, query);
+
+  // on_demand：本地后端没给出像样的结果时，才向 Firecrawl 补一次。
+  // 这里不预取、不批量补，也不在失败后重试——额度要留给真正需要的题。
+  if (mode === "on_demand") {
+    const localHits = contributions.reduce((sum, item) => sum + item.hits.length, 0);
+    if (needsSupplement(localHits, hits, reports)) {
+      const startedAt = Date.now();
+      const extra = await firecrawlSearch(queries[0], Math.max(limit, 8), Math.min(timeoutMs, 12_000));
+      const ms = Date.now() - startedAt;
+      const citations = extra.ok ? firecrawlCitations(extra.hits) : [];
+      if (citations.length > 0) {
+        log(dim(`  [search] 本地结果不足，Firecrawl 补 ${citations.length} 条 · ${ms}ms`));
+        contributions.push({ backend: "firecrawl", weight: FIRECRAWL_WEIGHT, hits: citations });
+        reports.set("firecrawl", { ok: true, count: citations.length, ms });
+        hits = fuse(contributions, limit, query);
+      } else {
+        reports.set("firecrawl", { ok: false, count: 0, ms, error: extra.error ?? "无结果" });
+      }
+    }
+  }
+
   const report: SearchReport = {
     query,
     queries,

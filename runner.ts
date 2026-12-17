@@ -20,6 +20,7 @@ import { LlmClient, resolveLlmConfig } from "./core/llm.ts";
 import { log, setLogSink } from "./core/log.ts";
 import { TraceRecorder } from "./core/trace.ts";
 import { createTools } from "./tools/index.ts";
+import { firecrawlSummary } from "./tools/firecrawl.ts";
 
 loadEnv({ path: fileURLToPath(new URL("./.env", import.meta.url)), quiet: true });
 setLogSink("stderr");
@@ -134,6 +135,8 @@ async function main(): Promise<void> {
     const result = await agent.run(args.prompt, { budgetMs });
     currentAnswer = result.answer;
     log(`[runner] 完成 ${result.elapsedMs}ms · 模型轮次 ${result.steps} · 工具 ${result.toolCalls} 次 · 来源 ${result.citations.length} 条`);
+    log(`[runner] ${firecrawlSummary()}`);
+    for (const note of result.notes) log(`[runner] 备注: ${note}`);
     finalize(result.answer);
   } catch (error) {
     const message = redact(error instanceof Error ? error.message : String(error));

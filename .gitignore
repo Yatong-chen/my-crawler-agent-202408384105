@@ -14,6 +14,9 @@ agent_trace.jsonl
 /tmp/
 .trace/
 
+# Firecrawl 额度计数与本地缓存（运行时生成，不入库）
+.firecrawl-state.json
+
 # 评测工具（体积大，不入库；本地按课程提供的方式下载）
 harness-bench
 

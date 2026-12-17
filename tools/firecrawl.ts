@@ -1,13 +1,32 @@
 /**
- * Firecrawl 兜底通道。
+ * Firecrawl 通道：检索补充（on-demand）+ 抓取兜底（反爬/JS 空壳）。
  *
- * 定位：**不是替换自研抓取**，而是在自研 fetch 被反爬（403/412）、超时、
- * 或只拿到 JS 空壳时，用第三方渲染服务把页面转成 Markdown 再交给模型。
- * 没有配置 FIRECRAWL_API_KEY 时整条链路自动跳过，不影响原有行为。
+ * 定位：**不是替换自研抓取**，而是在自研链路确实拿不到正文时补一刀。
+ *
+ * 为什么要有这一层：
+ *   - v1 不限次数，但 v2 开始限次、v3 只有一次机会，所以必须先把「用了多少次、花在哪、
+ *     哪些是白花的」记清楚，才能把额度留给真正需要的题；
+ *   - 同一道题重跑、同一批题复跑时，相同 query / URL 直接命中本地缓存，不重复扣额度；
+ *   - 一旦对端返回 402/429/401（额度耗尽、限流、key 失效），立刻熔断，
+ *     后续全部走本地后端，不再重试——避免把 v3 唯一的一次机会耗在失败请求上。
+ *
+ * 缓存只存**原始响应**（搜索命中、页面 Markdown），从不存题目或答案。
  */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
 
 const SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v2/scrape";
 const SEARCH_ENDPOINT = "https://api.firecrawl.dev/v2/search";
+
+/** 额度用尽/限流后的冷却时间（毫秒），冷却期内不再发请求。 */
+const DEFAULT_COOLDOWN_MS = 30 * 60_000;
+/** 缓存条目上限，防止状态文件无限膨胀。 */
+const MAX_CACHE_ENTRIES = 200;
+/** 缓存里单条正文的上限（抓取结果本来就会被截断，存太长没意义）。 */
+const MAX_CACHED_CHARS = 8_000;
+
+export type FirecrawlMode = "off" | "on_demand" | "parallel";
 
 export function firecrawlKey(): string | null {
   const key = process.env.FIRECRAWL_API_KEY?.trim();
@@ -18,18 +37,271 @@ export function hasFirecrawl(): boolean {
   return firecrawlKey() !== null;
 }
 
+/**
+ * 三种用法：
+ *   off       —— 完全不用（额度清零时）；
+ *   on_demand —— 默认：本地后端结果够用就不调，不够才补一次搜索；抓取只在原生失败时兜底；
+ *   parallel  —— 和本地后端并行跑（等同 v1 的行为，额度充足时可以用）。
+ */
+export function firecrawlMode(): FirecrawlMode {
+  const explicit = process.env.FIRECRAWL_SEARCH_MODE?.trim().toLowerCase();
+  if (explicit === "off" || explicit === "on_demand" || explicit === "parallel") return explicit;
+  // 兼容老配置：FIRECRAWL_SEARCH=0 表示只做抓取兜底
+  if (process.env.FIRECRAWL_SEARCH === "0") return "off";
+  return "on_demand";
+}
+
+// ------------------------------------------------------------------ 状态文件
+
+interface CacheEntry {
+  readonly at: number;
+  readonly payload: string;
+}
+
+interface FirecrawlState {
+  /** 当日计数所属日期（YYYY-MM-DD），跨天自动清零。 */
+  date: string;
+  dayCalls: number;
+  /** 熔断截止时间戳；0 表示未熔断。 */
+  blockedUntil: number;
+  cache: Record<string, CacheEntry>;
+}
+
+let state: FirecrawlState | null = null;
+
+function statePath(): string {
+  return path.resolve(process.env.FIRECRAWL_STATE_PATH?.trim() || ".firecrawl-state.json");
+}
+
+function today(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function emptyState(): FirecrawlState {
+  return { date: today(), dayCalls: 0, blockedUntil: 0, cache: {} };
+}
+
+function loadState(): FirecrawlState {
+  if (state !== null) return state;
+  try {
+    const raw = fs.readFileSync(statePath(), "utf-8");
+    const parsed = JSON.parse(raw) as Partial<FirecrawlState>;
+    state = {
+      date: typeof parsed.date === "string" ? parsed.date : today(),
+      dayCalls: typeof parsed.dayCalls === "number" ? parsed.dayCalls : 0,
+      blockedUntil: typeof parsed.blockedUntil === "number" ? parsed.blockedUntil : 0,
+      cache: parsed.cache !== undefined && parsed.cache !== null && typeof parsed.cache === "object"
+        ? parsed.cache as Record<string, CacheEntry>
+        : {},
+    };
+  } catch {
+    state = emptyState();
+  }
+  if (state.date !== today()) {
+    state.date = today();
+    state.dayCalls = 0;
+  }
+  return state;
+}
+
+function saveState(): void {
+  if (state === null) return;
+  try {
+    // 条目太多时丢最早的一半，保证文件不会一直变大
+    const keys = Object.keys(state.cache);
+    if (keys.length > MAX_CACHE_ENTRIES) {
+      const sorted = keys
+        .map((key) => ({ key, at: state?.cache[key]?.at ?? 0 }))
+        .sort((a, b) => a.at - b.at);
+      for (const item of sorted.slice(0, keys.length - MAX_CACHE_ENTRIES)) {
+        delete state.cache[item.key];
+      }
+    }
+    fs.writeFileSync(statePath(), JSON.stringify(state), "utf-8");
+  } catch {
+    // 状态文件写不了不影响主流程（例如只读目录、工作区不可写）
+  }
+}
+
+// ------------------------------------------------------------------ 计数与配额
+
+export interface FirecrawlStats {
+  readonly mode: FirecrawlMode;
+  /** 本进程拿到的命中缓存次数（不计入额度）。 */
+  readonly cacheHits: number;
+  /** 本进程实际发出的请求数。 */
+  readonly calls: number;
+  readonly search: number;
+  readonly scrape: number;
+  readonly failures: number;
+  /** 当日累计请求数（跨进程持久化）。 */
+  readonly dayCalls: number;
+  readonly dayLimit: number;
+  readonly runLimit: number;
+  readonly blocked: boolean;
+}
+
+const counters = { cacheHits: 0, calls: 0, search: 0, scrape: 0, failures: 0 };
+
+function intEnv(name: string, fallback: number): number {
+  const raw = Number(process.env[name]);
+  return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : fallback;
+}
+
+function dayLimit(): number {
+  // v1 默认不限；v2 起把上限写进环境变量，代码不用改
+  return intEnv("FIRECRAWL_MAX_CALLS_PER_DAY", 0);
+}
+
+function runLimit(): number {
+  return intEnv("FIRECRAWL_MAX_CALLS_PER_RUN", 0);
+}
+
+export function firecrawlStats(): FirecrawlStats {
+  const current = loadState();
+  return {
+    mode: hasFirecrawl() ? firecrawlMode() : "off",
+    cacheHits: counters.cacheHits,
+    calls: counters.calls,
+    search: counters.search,
+    scrape: counters.scrape,
+    failures: counters.failures,
+    dayCalls: current.dayCalls,
+    dayLimit: dayLimit(),
+    runLimit: runLimit(),
+    blocked: current.blockedUntil > Date.now(),
+  };
+}
+
+/** 一行摘要，CLI / trace 复盘用。 */
+export function firecrawlSummary(): string {
+  const s = firecrawlStats();
+  if (s.mode === "off") return "firecrawl 未启用";
+  const day = s.dayLimit > 0 ? `${s.dayCalls}/${s.dayLimit}` : `${s.dayCalls}`;
+  return [
+    `firecrawl ${s.mode}`,
+    `调用 ${s.calls} 次(搜${s.search}/抓${s.scrape})`,
+    `缓存命中 ${s.cacheHits}`,
+    `失败 ${s.failures}`,
+    `今日 ${day}`,
+    s.blocked ? "已熔断" : "",
+  ].filter((part) => part.length > 0).join(" · ");
+}
+
+/** 熔断：对端说额度没了/被限流，就别再敲了。 */
+function trip(reason: string): void {
+  const current = loadState();
+  const cooldown = intEnv("FIRECRAWL_COOLDOWN_MIN", DEFAULT_COOLDOWN_MS / 60_000) * 60_000;
+  current.blockedUntil = Date.now() + Math.max(cooldown, 60_000);
+  saveState();
+  console.warn(`[firecrawl] 熔断 ${Math.round(Math.max(cooldown, 60_000) / 60_000)} 分钟：${reason}`);
+}
+
+/** 判断这次能不能发请求；返回 null 表示可以，否则返回不可用原因。 */
+function guard(kind: "search" | "scrape"): string | null {
+  if (!hasFirecrawl()) return "未配置 FIRECRAWL_API_KEY";
+  const mode = firecrawlMode();
+  if (mode === "off") return "Firecrawl 已关闭（FIRECRAWL_SEARCH_MODE=off）";
+
+  const current = loadState();
+  if (current.blockedUntil > Date.now()) {
+    const minutes = Math.ceil((current.blockedUntil - Date.now()) / 60_000);
+    return `Firecrawl 处于熔断状态（约 ${minutes} 分钟后解除）`;
+  }
+
+  const limit = runLimit();
+  if (limit > 0 && counters.calls >= limit) {
+    return `本次运行 Firecrawl 调用已达上限（${limit} 次）`;
+  }
+  const day = dayLimit();
+  if (day > 0 && current.dayCalls >= day) {
+    return `今日 Firecrawl 调用已达上限（${day} 次）`;
+  }
+
+  current.dayCalls += 1;
+  counters.calls += 1;
+  counters[kind] += 1;
+  saveState();
+  return null;
+}
+
+/** HTTP 状态是否意味着“别再试了”。 */
+function isFatalStatus(status: number): boolean {
+  return status === 401 || status === 402 || status === 403 || status === 429;
+}
+
+// ------------------------------------------------------------------ 缓存
+
+/** 缓存关闭 / TTL 过期 / 未命中都返回 null。 */
+function cacheGet(key: string): string | null {
+  if (process.env.FIRECRAWL_CACHE === "0") return null;
+  const ttlMinutes = intEnv("FIRECRAWL_CACHE_TTL_MIN", 720);
+  if (ttlMinutes === 0) return null;
+
+  const entry = loadState().cache[key];
+  if (entry === undefined) return null;
+  if (Date.now() - entry.at > ttlMinutes * 60_000) return null;
+  counters.cacheHits += 1;
+  return entry.payload;
+}
+
+function cacheSet(key: string, payload: unknown): void {
+  if (process.env.FIRECRAWL_CACHE === "0") return;
+  if (intEnv("FIRECRAWL_CACHE_TTL_MIN", 720) === 0) return;
+  const current = loadState();
+  current.cache[key] = { at: Date.now(), payload: JSON.stringify(payload) };
+  saveState();
+}
+
+/** URL 归一成缓存键：去掉协议、www、末尾斜杠和常见跟踪参数。 */
+function urlKey(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, "");
+    for (const name of ["utm_source", "utm_medium", "utm_campaign", "spm", "from"]) {
+      parsed.searchParams.delete(name);
+    }
+    const search = parsed.searchParams.toString();
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${host}${pathname}${search.length > 0 ? `?${search}` : ""}`;
+  } catch {
+    return url.replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
+  }
+}
+
+// ------------------------------------------------------------------ 抓取
+
 export interface ScrapeResult {
   readonly ok: boolean;
   readonly markdown: string;
   readonly title: string;
   readonly publishedAt: string | null;
   readonly error?: string;
+  readonly cached?: boolean;
 }
 
 /** 抓一个页面，返回清洗后的 Markdown。失败返回 ok=false，不抛异常。 */
 export async function firecrawlScrape(url: string, timeoutMs = 15_000): Promise<ScrapeResult> {
-  const key = firecrawlKey();
-  if (key === null) return { ok: false, markdown: "", title: "", publishedAt: null, error: "未配置 FIRECRAWL_API_KEY" };
+  const key = `scrape:${urlKey(url)}`;
+  const cached = cacheGet(key);
+  if (cached !== null) {
+    try {
+      const parsed = JSON.parse(cached) as ScrapeResult;
+      return { ...parsed, cached: true };
+    } catch {
+      // 缓存坏了就当成没命中
+    }
+  }
+
+  const blocked = guard("scrape");
+  if (blocked !== null) {
+    return { ok: false, markdown: "", title: "", publishedAt: null, error: blocked };
+  }
+
+  const apiKey = firecrawlKey();
+  if (apiKey === null) {
+    return { ok: false, markdown: "", title: "", publishedAt: null, error: "未配置 FIRECRAWL_API_KEY" };
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -38,7 +310,7 @@ export async function firecrawlScrape(url: string, timeoutMs = 15_000): Promise<
       method: "POST",
       signal: controller.signal,
       headers: {
-        "Authorization": `Bearer ${key}`,
+        "Authorization": `Bearer ${apiKey}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -63,21 +335,27 @@ export async function firecrawlScrape(url: string, timeoutMs = 15_000): Promise<
 
     if (!response.ok || payload === null || payload.success === false) {
       const reason = payload?.error ?? `HTTP ${response.status}`;
+      counters.failures += 1;
+      if (isFatalStatus(response.status)) trip(reason);
       return { ok: false, markdown: "", title: "", publishedAt: null, error: reason };
     }
 
     const markdown = (payload.data?.markdown ?? "").trim();
     if (markdown.length === 0) {
+      counters.failures += 1;
       return { ok: false, markdown: "", title: "", publishedAt: null, error: "Firecrawl 返回空正文" };
     }
 
-    return {
+    const result: ScrapeResult = {
       ok: true,
-      markdown,
+      markdown: markdown.slice(0, MAX_CACHED_CHARS),
       title: payload.data?.metadata?.title ?? "",
       publishedAt: payload.data?.metadata?.publishedTime?.slice(0, 10) ?? null,
     };
+    cacheSet(key, result);
+    return result;
   } catch (error) {
+    counters.failures += 1;
     const reason = error instanceof Error
       ? (error.name === "AbortError" ? "Firecrawl 超时" : error.message)
       : String(error);
@@ -86,6 +364,8 @@ export async function firecrawlScrape(url: string, timeoutMs = 15_000): Promise<
     clearTimeout(timer);
   }
 }
+
+// ------------------------------------------------------------------ 搜索
 
 export interface FirecrawlHit {
   readonly title: string;
@@ -100,14 +380,35 @@ interface FirecrawlRow {
   readonly markdown?: string;
 }
 
-/** 用 Firecrawl 的搜索接口补一轮检索（本地后端全挂或结果太差时用）。 */
+export interface FirecrawlSearchResult {
+  readonly ok: boolean;
+  readonly hits: readonly FirecrawlHit[];
+  readonly error?: string;
+  readonly cached?: boolean;
+}
+
+/** 用 Firecrawl 的搜索接口补一轮检索（本地后端结果不够用时）。 */
 export async function firecrawlSearch(
   query: string,
   limit = 8,
   timeoutMs = 15_000,
-): Promise<{ ok: boolean; hits: FirecrawlHit[]; error?: string }> {
-  const key = firecrawlKey();
-  if (key === null) return { ok: false, hits: [], error: "未配置 FIRECRAWL_API_KEY" };
+): Promise<FirecrawlSearchResult> {
+  const key = `search:${query.trim().toLowerCase()}:${limit}`;
+  const cached = cacheGet(key);
+  if (cached !== null) {
+    try {
+      const hits = JSON.parse(cached) as FirecrawlHit[];
+      return { ok: true, hits, cached: true };
+    } catch {
+      // 缓存坏了就当成没命中
+    }
+  }
+
+  const blocked = guard("search");
+  if (blocked !== null) return { ok: false, hits: [], error: blocked };
+
+  const apiKey = firecrawlKey();
+  if (apiKey === null) return { ok: false, hits: [], error: "未配置 FIRECRAWL_API_KEY" };
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -116,7 +417,7 @@ export async function firecrawlSearch(
       method: "POST",
       signal: controller.signal,
       headers: {
-        "Authorization": `Bearer ${key}`,
+        "Authorization": `Bearer ${apiKey}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ query, limit, lang: "zh" }),
@@ -133,6 +434,8 @@ export async function firecrawlSearch(
       | null;
 
     if (!response.ok || payload === null) {
+      counters.failures += 1;
+      if (isFatalStatus(response.status)) trip(`HTTP ${response.status}`);
       return { ok: false, hits: [], error: `HTTP ${response.status}` };
     }
 
@@ -154,8 +457,10 @@ export async function firecrawlSearch(
       });
       if (hits.length >= limit) break;
     }
+    if (hits.length > 0) cacheSet(key, hits);
     return { ok: true, hits };
   } catch (error) {
+    counters.failures += 1;
     const reason = error instanceof Error
       ? (error.name === "AbortError" ? "Firecrawl 搜索超时" : error.message)
       : String(error);
