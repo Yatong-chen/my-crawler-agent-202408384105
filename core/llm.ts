@@ -18,6 +18,12 @@ export interface LlmConfig {
 
 const DEFAULT_BASE_URL = "https://api.deepseek.com";
 
+/**
+ * 默认采样温度。事实检索题希望同一道题两次跑出来的检索路径和答案尽量一致，
+ * 所以默认贴近 0；需要发散时由调用方显式传 temperature。
+ */
+const DEFAULT_TEMPERATURE = 0.1;
+
 /** 解析配置：显式参数 > 判题平台注入的环境变量 > .env。 */
 export function resolveLlmConfig(override: Partial<LlmConfig> = {}): LlmConfig {
   const baseUrl = clean(override.baseUrl ?? process.env.HB_BASE_URL ?? DEFAULT_BASE_URL);
@@ -59,6 +65,28 @@ export interface LlmToolCall {
   readonly arguments: string;
 }
 
+/** 本进程累计的 token 用量：平台榜单要显示用量，必须由 Agent 自己上报。 */
+export interface ModelUsage {
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly totalTokens: number;
+  readonly calls: number;
+}
+
+const usageTotals = { promptTokens: 0, completionTokens: 0, totalTokens: 0, calls: 0 };
+
+export function llmUsage(): ModelUsage {
+  return { ...usageTotals };
+}
+
+/** 网关没回 usage 时的兜底估算：中文按 1 字≈1 token、英文按 4 字符≈1 token 粗算。 */
+export function estimateTokens(text: string): number {
+  if (text.length === 0) return 0;
+  const ascii = (text.match(/[\x00-\x7F]/g) ?? []).length;
+  const wide = text.length - ascii;
+  return Math.ceil(ascii / 4) + wide;
+}
+
 export interface LlmReply {
   readonly content: string;
   /** 推理模型（如 deepseek-reasoner）的思考内容，正文为空时兜底用。 */
@@ -94,6 +122,8 @@ export class LlmClient {
   readonly config: LlmConfig;
   /** 网关实际接受的模型名，第一次成功调用后记住。 */
   private activeModel: string | undefined;
+  /** 网关不接受 temperature 时置位，后续请求不再携带这个字段。 */
+  private temperatureUnsupported = false;
 
   constructor(config: LlmConfig) {
     this.config = config;
@@ -116,17 +146,21 @@ export class LlmClient {
     const base: Record<string, unknown> = {
       messages,
       stream: false,
-      temperature: options.temperature ?? 0.2,
     };
     if (options.tools !== undefined && options.tools.length > 0) {
       base.tools = options.tools;
       base.tool_choice = options.toolChoice ?? "auto";
     }
+    if (!this.temperatureUnsupported) {
+      base.temperature = options.temperature ?? DEFAULT_TEMPERATURE;
+    }
 
     let lastError: unknown;
     for (const model of this.candidates()) {
-      const body = { ...base, model };
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      const body: Record<string, unknown> = { ...base, model };
+      let attempt = 0;
+      while (attempt < 2) {
+        attempt += 1;
         try {
           const reply = await this.once(body, timeoutMs, options.signal);
           if (model !== this.config.model) log(dim(`  [llm] 网关接受模型 ${model}`));
@@ -135,10 +169,19 @@ export class LlmClient {
         } catch (error) {
           lastError = error;
           if (options.signal?.aborted) break;
+          // 有的代理直接拒掉 temperature 字段：摘掉它重发，不浪费一次重试机会
+          if (isTemperatureRejection(error) && !this.temperatureUnsupported) {
+            this.temperatureUnsupported = true;
+            delete body.temperature;
+            delete base.temperature;
+            log(dim("  [llm] 网关不接受 temperature，后续请求不再携带该字段"));
+            attempt -= 1;
+            continue;
+          }
           // 模型名不被网关接受时换成下一个候选，不要浪费时间重试
           if (isModelRejection(error)) break;
           // 只在还有余量时重试一次，避免把时间预算耗在重试上。
-          if (attempt === 0 && timeoutMs > 6_000) {
+          if (attempt === 1 && timeoutMs > 6_000) {
             await sleep(500);
             continue;
           }
@@ -148,6 +191,59 @@ export class LlmClient {
       if (!isModelRejection(lastError)) break;
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+
+  /**
+   * 图片读数：把一张图（公网 URL 或 data URL）连同“只读图内数据”的指令交给支持图片输入的模型。
+   *
+   * 这是通用能力，跟具体题目无关：入参只有图片和一句约束，返回的是图上可见的数值，
+   * 不在这里拼题目答案，也不做任何站点/题目特化。图片输入失败时返回 ok=false，
+   * 由调用方决定是否继续（图表题拿不到读数就只能走别的取证路径）。
+   */
+  async vision(
+    image: string,
+    instruction: string,
+    options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
+  ): Promise<{ readonly ok: boolean; readonly text: string; readonly error?: string }> {
+    if (!this.ready) return { ok: false, text: "", error: "缺少 API Key" };
+
+    const models = [...new Set([
+      clean(process.env.VISION_MODEL ?? ""),
+      this.config.model,
+      "deepseek-chat",
+      "deepseek-flash",
+    ].filter((item) => item.length > 0))];
+    const timeoutMs = Math.max(8_000, Math.min(options.timeoutMs ?? 25_000, this.config.timeoutMs));
+
+    let lastError = "";
+    for (const model of models) {
+      const body: Record<string, unknown> = {
+        model,
+        stream: false,
+        messages: [
+          { role: "system", content: VISION_SYSTEM_PROMPT },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: instruction },
+              { type: "image_url", image_url: { url: image } },
+            ],
+          },
+        ],
+      };
+      if (!this.temperatureUnsupported) body.temperature = 0;
+      try {
+        const reply = await this.once(body, timeoutMs, options.signal);
+        if (reply.content.length > 0) return { ok: true, text: reply.content };
+        lastError = "视觉模型返回空内容";
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+        if (isTemperatureRejection(error) && !this.temperatureUnsupported) this.temperatureUnsupported = true;
+        // 超时/取消不再换模型重试：一次已经等够了，换模型只会把时间预算翻倍烧掉
+        if (/abort|timeout|超时|timed out/i.test(lastError)) break;
+      }
+    }
+    return { ok: false, text: "", error: lastError };
   }
 
   /** 平台网关对模型名的要求不固定，按候选顺序试，首个成功的记住。 */
@@ -190,7 +286,16 @@ export class LlmClient {
         throw new Error(`HTTP ${response.status} ${detail.slice(0, 200)}`);
       }
 
-      const payload = await response.json() as { choices?: readonly RawChoice[] };
+      const payload = await response.json() as {
+        choices?: readonly RawChoice[];
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          prompt_cache_hit_tokens?: number;
+        };
+      };
+      recordUsage(payload.usage);
       const choice = payload.choices?.[0];
       const message = choice?.message;
       const toolCalls = (message?.tool_calls ?? []).map((call, index) => ({
@@ -220,11 +325,42 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** 把网关返回的 usage 累加起来；网关不返回时不算，绝不用估算值冒充真实用量。 */
+function recordUsage(usage: {
+  readonly prompt_tokens?: number;
+  readonly completion_tokens?: number;
+  readonly total_tokens?: number;
+} | undefined): void {
+  if (usage === undefined) return;
+  const prompt = typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0;
+  const completion = typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0;
+  const total = typeof usage.total_tokens === "number" ? usage.total_tokens : prompt + completion;
+  usageTotals.promptTokens += prompt;
+  usageTotals.completionTokens += completion;
+  usageTotals.totalTokens += total;
+  usageTotals.calls += 1;
+}
+
+/** 视觉读数的系统提示：只管“读图上有什么”，不管“题目答案是什么”。 */
+const VISION_SYSTEM_PROMPT = `你是图表读数助手。只读数，不推理、不联网、不猜。
+
+要求：
+1. 先说明图里有什么：图表类型、横轴/纵轴分别是什么、单位、图例里有几条系列（名称+颜色）。
+2. 按横轴刻度逐个数据点读数，输出表格：「横轴值 | 系列A | 系列B | …」。只写图上能看到的值，看不清就写「不清」。
+3. 如果指令要求比较两个系列，就按你读出的数值逐点写明谁高谁低，并标出对应的横轴值。
+4. 不要给出任何图上读不出来的信息；图中没有坐标轴或数值时，直接说明这里是文字/照片还是示意图。`;
+
 /** 模型名不被网关接受（400/404/422 且提到 model）时，换下一个候选模型。 */
 function isModelRejection(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
   if (!/HTTP (400|404|422|500)/.test(text)) return false;
   return /model|模型|not found|invalid/i.test(text);
+}
+
+/** 部分代理不认 temperature 字段（400 + temperature）。 */
+function isTemperatureRejection(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /HTTP (400|422)/.test(text) && /temperature/i.test(text);
 }
 
 type FetchResponse = {

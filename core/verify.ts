@@ -7,6 +7,8 @@
  * 由模型自己决定改还是不改。代码只负责核对，不负责下结论。
  */
 
+import { isPlaceholderAnswer } from "./answer.ts";
+
 const UNIT_SCALE: Readonly<Record<string, number>> = {
   千: 1e3,
   万: 1e4,
@@ -210,6 +212,180 @@ const MULTI_TARGET_QUESTION = /分别|各自|各是|两篇|两场|两位|两个|
 /** 题目要求统计条数/个数。 */
 const COUNT_QUESTION = /多少(条|个|篇|场|次|所|家|项|份|位|人|名)|共(有|计)?\s*多少|总数|数量是/;
 
+/** 页面自己声明的总数：“共 16 条”“共计 8 项”“共 2 页”。 */
+const DECLARED_TOTAL = /共\s*(?:计)?\s*(\d{1,4})\s*(条|项|篇|个|场|次|份|人|位|名|所|家)/g;
+const DECLARED_PAGES = /共\s*(\d{1,3})\s*页/g;
+
+/**
+ * 计数题核对：答案里的数字要能和材料里“页面自己声明的总数”对上。
+ * 只在该对不上时提示，不替模型改数字——列表可能跨页，改错比不改更糟。
+ */
+export function checkDeclaredTotal(
+  answer: string,
+  question: string,
+  evidence: readonly string[],
+): string | null {
+  if (evidence.length === 0 || !COUNT_QUESTION.test(question)) return null;
+
+  const answerNumber = /^\s*(\d{1,5})\s*(?:条|项|篇|个|场|次|份|人|位|名)?[\s。.]*$/.exec(answer)?.[1];
+  if (answerNumber === undefined) return null;
+
+  // 题目没写统计单位（“共多少”）时不做这项核对：口径不明，硬比只会误伤
+  const unit = /(条|项|篇|个|场|次|份|人|位|名|所|家)/.exec(question)?.[1];
+  if (unit === undefined) return null;
+  const haystack = evidence.join("\n");
+
+  const totals: string[] = [];
+  DECLARED_TOTAL.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = DECLARED_TOTAL.exec(haystack)) !== null) {
+    if (match[2] !== unit) continue;
+    const value = String(Number(match[1]));
+    if (!totals.includes(value)) totals.push(value);
+  }
+  if (totals.length === 0) return null;
+  if (totals.includes(String(Number(answerNumber)))) return null;
+
+  const pages: string[] = [];
+  DECLARED_PAGES.lastIndex = 0;
+  while ((match = DECLARED_PAGES.exec(haystack)) !== null) {
+    const value = String(Number(match[1]));
+    if (!pages.includes(value)) pages.push(value);
+  }
+
+  return `你给的是 ${answerNumber}，但材料里页面自己声明的是“共 ${totals.join("/")} ${unit}”`
+    + (pages.length > 0 ? `、“共 ${pages.join("/")} 页”` : "")
+    + "。请以页面声明总数为准，并核对：是否还有下一页没翻、栏目是否选对（不是学院首页而是通知公告栏目）、有没有把同一批内容重复计数。";
+}
+
+// ------------------------------------------------------------------ 答案形态核对
+
+/** 题目问的是时间。 */
+const TIME_QUESTION = /何时|什么时候|哪天|哪一年|哪年|日期|时间|年月日/;
+/** 题目问的是比例/百分比。 */
+const PERCENT_QUESTION = /比例|百分比|占比|百分之|%|％/;
+
+/**
+ * 答案形态核对：只判断“答的东西是不是题目要的那一类”，不判断事实对错。
+ * 数量题写成一句话、时间题写成人名、多对象题只答一半，都属于“答非所问”。
+ */
+export function checkAnswerShape(question: string, answer: string): string | null {
+  const value = answer.trim();
+  if (value.length === 0) return null;
+
+  if (COUNT_QUESTION.test(question) && !/\d/.test(value) && !/[一二三四五六七八九十百千]+(?:条|项|篇|个|场|次|份|人|位|名)/.test(value)) {
+    return "题目问的是数量，你的答案里没有任何数字。请回到列表页/表格/正文，把页面自报的条数或可数的条目写成数字。";
+  }
+
+  if (TIME_QUESTION.test(question) && !/(?:19|20)\d{2}|月|日|年/.test(value)) {
+    return "题目问的是时间，你的答案里没有年月日。请回到正文核对日期，并区分“发布/更新”与“活动/报告/生效”的时间。";
+  }
+
+  if (MULTI_TARGET_QUESTION.test(question)) {
+    const segments = value.split(/[；;]+/).map((part) => part.trim()).filter((part) => part.length > 0);
+    if (segments.length < 2) {
+      return "题目要求按对象分别给出结果（分别/各自/两篇/两位…）。请按提问顺序把每个对象的结果分开写，用「；」分隔，并带上对应的人名或名称。";
+    }
+  }
+  return null;
+}
+
+/**
+ * 最后一手：模型交出的是计划句/标记而不是答案时，从材料里取一个最可能的字面值。
+ *
+ * 只做两种高精度抽取，不猜人名、不猜日期：
+ *   - 数量题：页面自报的“共 N 单位”，或本页可数的条数；
+ *   - 比例题：材料里出现的第一个百分比。
+ * 抽不到就返回空串，由上层决定怎么收口。
+ */
+export function extractEvidenceAnswer(question: string, evidence: readonly string[]): string {
+  if (evidence.length === 0) return "";
+  const haystack = evidence.join("\n");
+
+  if (COUNT_QUESTION.test(question)) {
+    const unit = /(条|项|篇|个|场|次|份|人|位|名|所|家)/.exec(question)?.[1];
+    if (unit !== undefined) {
+      DECLARED_TOTAL.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = DECLARED_TOTAL.exec(haystack)) !== null) {
+        if (match[2] === unit) return String(Number(match[1]));
+      }
+      const listed = new RegExp(`本页\\s*(\\d{1,4})\\s*${unit}`).exec(haystack);
+      if (listed !== null) return String(Number(listed[1]));
+    }
+  }
+
+  if (PERCENT_QUESTION.test(question)) {
+    const percent = /(\d[\d,]*(?:\.\d+)?)\s*[%％]/.exec(haystack);
+    if (percent !== null) return `${percent[1]}%`;
+  }
+
+  // 时间题：优先取页面里“活动/报告时间”这类实际发生时间，没有就取第一个完整年月日
+  if (TIME_QUESTION.test(question)) {
+    const event = /(报告时间|讲座时间|活动时间|会议时间|举行时间|举办时间|答辩时间)[^\d]{0,10}(20\d{2}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2})/.exec(haystack);
+    if (event !== null) return normalizeDate(event[2]);
+    const first = datesIn(haystack)[0];
+    if (first !== undefined) return first.iso;
+  }
+
+  return "";
+}
+
+/** 把 “2017 年 5 月 24 日 / 2017-5-24” 统一写成 2017-05-24。 */
+function normalizeDate(raw: string): string {
+  const match = /(20\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/.exec(raw);
+  if (match === null) return raw.trim();
+  return `${match[1]}-${String(Number(match[2])).padStart(2, "0")}-${String(Number(match[3])).padStart(2, "0")}`;
+}
+
+/**
+ * 角色核对：题目问的是某个实体的属性（昵称/作者/报告人/粉丝），
+ * 而答案直接抄了题目里那个实体本身——这是最常见的“问 A 答 A”型错误。
+ * 只提示，不替模型改答案。
+ */
+const ATTRIBUTE_ASK = /昵称|名字|姓名|用户名|账号|作者|报告人|主讲人|嘉宾|博主|粉丝|UP主|频道名|标题/;
+const QUOTED_SUBJECT = /[「『“"《]([^」』”"》]{2,40})[」』”"》]/g;
+
+export function checkEntityRole(question: string, answer: string): string | null {
+  if (!ATTRIBUTE_ASK.test(question)) return null;
+  const value = answer.trim().replace(/[。.]$/, "");
+  if (value.length < 2) return null;
+
+  const subjects: string[] = [];
+  QUOTED_SUBJECT.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = QUOTED_SUBJECT.exec(question)) !== null) {
+    const subject = match[1].trim();
+    if (subject.length >= 2) subjects.push(subject);
+  }
+  if (subjects.length === 0) return null;
+
+  for (const subject of subjects) {
+    if (subject === value || subject.includes(value) || value.includes(subject)) {
+      return `你答的「${value}」正是题目里给出的那个主体（${subject}），而题目问的是它的另一项属性（昵称/作者/报告人等）。请回到正文找出真正的属性值，不要拿主体名称顶替。`;
+    }
+  }
+  return null;
+}
+
+/**
+ * 题目问的是“哪几个/哪些点/分别哪几项”时，答案本来就该是多个值。
+ * 只对“裸数值答案”提这一条，避免误伤“一个人名就是唯一答案”这类题。
+ */
+const MULTI_VALUE_QUESTION = /哪几(?:个|条|项|轮|位|年|次|种|处|家|所|篇|场)|哪些(?:点|值|年|项|条)|列出(?:全部|所有)|全部列出/;
+
+export function checkMultiValueCompleteness(question: string, answer: string): string | null {
+  if (!MULTI_VALUE_QUESTION.test(question)) return null;
+  const value = answer.trim().replace(/[。.]$/, "");
+  if (value.length === 0) return null;
+  // 只要答案里的数值只有一个，就值得提醒：“第6个epoch”“2 个”这种都算一个值
+  const numbers = value.match(/[+\-]?\d[\d,]*(?:\.\d+)?/g) ?? [];
+  if (numbers.length !== 1) return null;
+  // 太长的一般是句子而不是答案，不做这一条判断
+  if (value.length > 30) return null;
+  return `题目问的是“哪几个/哪些点”，答案通常不止一个值，而你只给了一个（${value}）。请回到图表或列表，把符合条件的每个值都列出来（用逗号分隔），不要只报第一个读到的。`;
+}
+
 /** 本次运行的取证强度：给覆盖度判断用，和题目内容无关。 */
 export interface EvidenceProfile {
   /** 成功执行过的检索次数。 */
@@ -232,7 +408,7 @@ export function checkCoverage(question: string, profile: EvidenceProfile): strin
     return "题目要逐项给出多个对象的结果，目前只打开了 1 个正文页。请为其余每个对象各找到独立出处（论文页、公告页、人物页），再合并作答。";
   }
   if (COUNT_QUESTION.test(question) && profile.listPages === 0) {
-    return "题目要统计条数。请打开对应栏目或列表页（含分页），按时间范围和栏目逐条核对后给出总数，不要用摘要里的“若干/多个”估计。";
+    return "题目要统计条数。请打开对应栏目或列表页（含分页）：先看页面自报的“共 N 条 / 共 M 页”，再按时间范围和栏目逐条核对；不要用摘要里的“若干/多个”估计，也不要只数第一页。";
   }
   return null;
 }
@@ -251,13 +427,38 @@ export function reviewAnswer(input: {
 }): string[] {
   const hints: string[] = [];
 
+  // 占位答案排在第一位：它比“数值没出处”严重得多，等同于交白卷
+  if (isPlaceholderAnswer(input.answer)) {
+    hints.push(
+      "这条内容不是答案（“未标注/未知/暂无/1、2、3”这类占位或放弃措辞，判分等于白卷）。"
+      + "请换一个角度继续取证：换关键词或中英文切换、用 site: 限定站点、打开机构官网的通知公告栏目/站内检索页、"
+      + "改用第三方汇总文章；论文类问题可直接抓 Crossref 或 OpenAlex 的 JSON 元数据。确认后再给出具体答案。",
+    );
+  }
+
+  // 答案形态（数量题没数字 / 时间题没日期 / 多对象只答一半）排在第二：这类“答非所问”比数值口径错更致命
+  const shapeHint = checkAnswerShape(input.question, input.answer);
+  if (shapeHint !== null) hints.push(shapeHint);
+
+  // “哪几个”只给了一个值：多半是漏读了图上的其他数据点
+  const multiHint = checkMultiValueCompleteness(input.question, input.answer);
+  if (multiHint !== null) hints.push(multiHint);
+
+  // 问属性却答主体（问“粉丝昵称”答成博主名）：这是最隐蔽的错，专门拦一道
+  const roleHint = checkEntityRole(input.question, input.answer);
+  if (roleHint !== null) hints.push(roleHint);
+
   const grounding = checkGrounding(input.answer, input.question, input.evidence);
   if (grounding.hint !== null) hints.push(grounding.hint);
 
   const dateHint = checkDateGrounding(input.answer, input.question, input.evidence);
   if (dateHint !== null) hints.push(dateHint);
 
-  if (input.coverageFirstTime !== false) {
+  const totalHint = checkDeclaredTotal(input.answer, input.question, input.evidence);
+  if (totalHint !== null) hints.push(totalHint);
+
+  // “一页都没打开”必须每次都提醒：检索词换得再多，也顶不上打开一个正文页
+  if (input.coverageFirstTime !== false || input.profile.fetches === 0) {
     const coverage = checkCoverage(input.question, input.profile);
     if (coverage !== null) hints.push(coverage);
   }

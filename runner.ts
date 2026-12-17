@@ -16,11 +16,14 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config as loadEnv } from "dotenv";
 import { MinimalAgent } from "./core/agent.ts";
-import { LlmClient, resolveLlmConfig } from "./core/llm.ts";
+import { isNonAnswer } from "./core/answer.ts";
+import { stripToolCallMarkup } from "./core/dsml.ts";
+import { LlmClient, llmUsage, resolveLlmConfig } from "./core/llm.ts";
 import { log, setLogSink } from "./core/log.ts";
 import { TraceRecorder } from "./core/trace.ts";
 import { createTools } from "./tools/index.ts";
 import { firecrawlSummary } from "./tools/firecrawl.ts";
+import { visionSummary } from "./tools/vision.ts";
 
 loadEnv({ path: fileURLToPath(new URL("./.env", import.meta.url)), quiet: true });
 setLogSink("stderr");
@@ -66,6 +69,7 @@ function parseArgs(argv: string[]): RunnerArgs {
 }
 
 const args = parseArgs(process.argv.slice(2));
+const startAt = Date.now();
 const budgetMs = clamp(Number(process.env.AGENT_BUDGET_MS ?? 48_000), 10_000, 110_000);
 const tracePath = path.resolve(process.env.HB_TRACE_PATH ?? "agent_trace.jsonl");
 const trace = new TraceRecorder(tracePath);
@@ -76,12 +80,37 @@ let currentAnswer = "";
 /** 看门狗触发时用它从已检索到的材料里抢救一个答案 */
 let agent: MinimalAgent | null = null;
 
-/** 唯一出口：写 answer.txt + trace，打印 <hb_result>。可被看门狗强制调用。 */
+/**
+ * 诊断状态：任何出口（正常、异常、看门狗）都落一份，
+ * 避免平台上出现“用量未知”这种连哪一步挂了都看不出来的题。
+ */
+const diagnostics = {
+  phase: "start",
+  model: "",
+  budgetMs: 0,
+  elapsedMs: 0,
+  steps: 0,
+  toolCalls: 0,
+  answerChars: 0,
+  notes: [] as string[],
+};
+
+/** 唯一出口：清洗答案 → 写 answer.txt + trace + 诊断 → 打印 <hb_result>。可被看门狗强制调用。 */
 function finalize(answer: string): void {
   if (finished) return;
   finished = true;
 
-  const text = answer.trim().length > 0 ? answer.trim() : "无法确定";
+  // 交卷前最后一道清洗：工具调用标记、计划句、空串都不许当答案交上去
+  const cleaned = stripToolCallMarkup(answer).trim();
+  let text = cleaned.length > 0 ? cleaned : answer.trim();
+  if (text.length === 0 || isNonAnswer(text)) {
+    const rescued = agent?.salvage() ?? "";
+    if (rescued.length > 0 && !isNonAnswer(rescued)) {
+      diagnostics.notes.push("出口答案不是有效答案，已改用模型此前说出的短答");
+      text = rescued;
+    }
+  }
+  if (text.length === 0) text = "无法确定";
 
   // 产物：写失败就不提交，避免平台读到不可读的文件
   const outputs: { path: string; content: string }[] = [];
@@ -99,7 +128,16 @@ function finalize(answer: string): void {
     log(`[runner] 写 trace 失败: ${String(error)}`);
   }
 
-  const payload = { answer: text, outputs, trace: written };
+  diagnostics.answerChars = text.length;
+  writeDiagnostics();
+
+  const payload = {
+    answer: text,
+    outputs,
+    trace: written,
+    // 注意：平台只允许 answer/outputs/trace 三个字段，多写任何字段都会预检失败。
+    // token 用量不在这里上报，只写进 agent_diagnostics.json 和 stderr 日志。
+  };
 
   process.stdout.write(`<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`);
   process.exit(0);
@@ -107,6 +145,9 @@ function finalize(answer: string): void {
 
 const watchdog = setTimeout(() => {
   log("[runner] 触发硬超时看门狗");
+  diagnostics.phase = "watchdog";
+  diagnostics.notes.push("触发硬超时看门狗，按已有材料收口");
+  diagnostics.elapsedMs = budgetMs + 6_000;
   // 看门狗只负责“别被平台杀掉”，答案尽量用已经拿到的最可信候选，而不是致歉文本
   const rescued = currentAnswer.trim().length > 0 ? currentAnswer : (agent?.salvage() ?? "");
   finalize(rescued.length > 0 ? rescued : "无法确定");
@@ -120,6 +161,8 @@ async function main(): Promise<void> {
   }
 
   const config = resolveLlmConfig({ baseUrl: args.baseUrl, apiKey: args.apiKey, model: args.model });
+  diagnostics.model = config.model;
+  diagnostics.budgetMs = budgetMs;
   log(`[runner] model=${config.model} budget=${budgetMs}ms`);
 
   if (!config.apiKey) {
@@ -129,17 +172,29 @@ async function main(): Promise<void> {
 
   const llm = new LlmClient(config);
   agent = new MinimalAgent(llm, trace);
-  for (const tool of createTools()) agent.registerTool(tool);
+  for (const tool of createTools(llm)) agent.registerTool(tool);
 
   try {
     const result = await agent.run(args.prompt, { budgetMs });
     currentAnswer = result.answer;
     log(`[runner] 完成 ${result.elapsedMs}ms · 模型轮次 ${result.steps} · 工具 ${result.toolCalls} 次 · 来源 ${result.citations.length} 条`);
-    log(`[runner] ${firecrawlSummary()}`);
+    log(`[runner] ${firecrawlSummary()} · ${visionSummary()}`);
+    // 用量只打 stderr 日志、写诊断文件；hb_result 只允许 answer/outputs/trace
+    const usage = llmUsage();
+    log(`[runner] token: prompt=${usage.promptTokens} completion=${usage.completionTokens} total=${usage.totalTokens}`);
     for (const note of result.notes) log(`[runner] 备注: ${note}`);
+    diagnostics.phase = "run";
+    diagnostics.elapsedMs = result.elapsedMs;
+    diagnostics.steps = result.steps;
+    diagnostics.toolCalls = result.toolCalls;
+    diagnostics.notes = [...result.notes];
     finalize(result.answer);
   } catch (error) {
     const message = redact(error instanceof Error ? error.message : String(error));
+
+    diagnostics.phase = "error";
+    diagnostics.elapsedMs = Date.now() - startAt;
+    diagnostics.notes.push(`运行异常：${message}`);
 
     // 兜底：至少给一个直答，避免整题空答案。
     let answer = `运行失败：${message}`;
@@ -156,6 +211,37 @@ async function main(): Promise<void> {
       // 忽略：保留错误信息即可
     }
     finalize(answer);
+  }
+}
+
+/**
+ * 失败归因：每题的用量、通道状况和备注都落一份本地文件。
+ * 跑完能直接看出“这题是检索被拦、抓取失败、读图失败，还是模型自己编的”，
+ * 复盘时不必再靠猜。正常/异常/看门狗三条出口都会调用它。
+ */
+function writeDiagnostics(): void {
+  const usage = llmUsage();
+  try {
+    fs.writeFileSync(path.resolve("agent_diagnostics.json"), JSON.stringify({
+      model: diagnostics.model,
+      phase: diagnostics.phase,
+      budgetMs: diagnostics.budgetMs,
+      elapsedMs: diagnostics.elapsedMs,
+      steps: diagnostics.steps,
+      toolCalls: diagnostics.toolCalls,
+      answerChars: diagnostics.answerChars,
+      usage: {
+        prompt_tokens: usage.promptTokens,
+        completion_tokens: usage.completionTokens,
+        total_tokens: usage.totalTokens,
+        calls: usage.calls,
+      },
+      firecrawl: firecrawlSummary(),
+      vision: visionSummary(),
+      notes: diagnostics.notes,
+    }, null, 2), "utf-8");
+  } catch (error) {
+    log(`[runner] 写诊断文件失败: ${String(error)}`);
   }
 }
 

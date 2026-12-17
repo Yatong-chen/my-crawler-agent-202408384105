@@ -22,6 +22,7 @@ import type { Citation } from "./core/types.ts";
 import { createTools } from "./tools/index.ts";
 import { firecrawlSummary } from "./tools/firecrawl.ts";
 import { searchMode } from "./tools/web-search.ts";
+import { visionSummary } from "./tools/vision.ts";
 
 loadEnv({ path: fileURLToPath(new URL("./.env", import.meta.url)), quiet: true });
 
@@ -38,7 +39,7 @@ function printBanner(): void {
   if (process.stdout.isTTY) console.clear();
   log();
   log(`${cyan("◆")} ${bold("MY CRAWLER AGENT")} ${dim("· 多后端搜索 + 正文抓取")}`);
-  log(dim(`  工具: web_search（百度 / Bing / 360 融合，本地结果不足才补 Firecrawl）· web_fetch（正文提取）`));
+  log(dim(`  工具: web_search（百度 / Bing / 360 融合，被风控时自动熔断换通道）· web_fetch（正文 / 列表 / 图片与数据链接）· read_chart（图表读数）`));
   log(dim(`  /help 帮助 · /stats 额度用量 · /clear 清空上下文 · /exit 退出`));
   log(dim(`  ${"─".repeat(56)}`));
   log();
@@ -57,7 +58,9 @@ function printStats(): void {
   log(`${cyan("◆")} ${bold("运行状态")}`);
   log(`  搜索模式: ${searchMode()}`);
   log(`  本地后端: ${process.env.SEARCH_BACKENDS ?? "baidu,bing,so360"}`);
+  log(`  备用后端: ${process.env.SEARCH_FALLBACK_BACKENDS ?? "duckduckgo"}（主后端被风控时启用）`);
   log(`  ${firecrawlSummary()}`);
+  log(`  ${visionSummary()}（上限 ${process.env.VISION_MAX_CALLS_PER_RUN ?? "3"} 次/题）`);
   log(dim(`  状态文件: ${process.env.FIRECRAWL_STATE_PATH ?? ".firecrawl-state.json"}（可删，删了就是清缓存+清当日计数）`));
   log();
 }
@@ -121,8 +124,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  const agent = new MinimalAgent(new LlmClient(llmConfig));
-  for (const tool of createTools()) agent.registerTool(tool);
+  const llm = new LlmClient(llmConfig);
+  const agent = new MinimalAgent(llm);
+  for (const tool of createTools(llm)) agent.registerTool(tool);
 
   printBanner();
   log(dim(`  模型: ${llmConfig.model} · 后端: ${process.env.SEARCH_BACKENDS ?? "baidu,bing,so360"}`));

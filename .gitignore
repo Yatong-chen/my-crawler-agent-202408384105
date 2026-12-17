@@ -24,3 +24,5 @@ harness-bench
 .DS_Store
 .idea/
 .vscode/
+# 每题诊断（运行时生成，不入库）
+agent_diagnostics.json

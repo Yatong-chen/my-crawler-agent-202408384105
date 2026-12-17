@@ -49,6 +49,14 @@ export interface SearchReport {
   readonly backends: readonly BackendReport[];
 }
 
+/** 一轮后端执行的结果（主后端与备用后端共用）。 */
+interface WaveResult {
+  readonly backend: Backend;
+  readonly hits: readonly Citation[];
+  readonly ms: number;
+  readonly error?: string;
+}
+
 function clip(text: string): string | null {
   const value = text.replace(/\s+/g, " ").trim();
   if (value.length === 0) return null;
@@ -80,6 +88,55 @@ function assertNotBlocked(name: string, finalUrl: string, body: string): void {
 function requireHits(name: string, hits: readonly Citation[]): Citation[] {
   if (hits.length === 0) throw new Error(`${name} 未解析到结果（被风控或页面结构变化）`);
   return [...hits];
+}
+
+// ---------------------------------------------------------------- 后端熔断
+
+/**
+ * 单次运行内的后端熔断。
+ *
+ * 背景：机房 IP 访问中文搜索引擎很容易连续撞验证码。以前每题 6 次检索、每次都要把
+ * 三个后端挨个撞一遍，光等超时就能把 48s 预算烧掉一半，最后还没拿到材料。
+ * 现在的规则很简单：同一个后端连续失败（风控/403/超时/0 结果）两次，本次运行里就不再选它，
+ * 后面几次检索直接跳到还能用的通道（备用后端 → Firecrawl），把时间留给取证据。
+ */
+interface BreakerEntry {
+  streak: number;
+  blockedUntil: number;
+  reason: string;
+}
+
+const breaker = new Map<string, BreakerEntry>();
+const BREAKER_STREAK = 2;
+/** 进程一般一题一个，8 分钟足够覆盖整题；跨题复用进程时也会自然过期。 */
+const BREAKER_TTL_MS = 8 * 60_000;
+/** 这些失败说明“再试也是一样的结果”，才值得熔断；偶发的解析异常不算。 */
+const BREAKER_ERROR = /验证码|风控|captcha|seccaptcha|HTTP (403|429|412)|超时|timeout|abort|未解析到结果/i;
+
+function blockedReason(name: string): string | null {
+  const entry = breaker.get(name);
+  if (entry === undefined) return null;
+  if (entry.blockedUntil <= Date.now()) {
+    breaker.delete(name);
+    return null;
+  }
+  return entry.reason;
+}
+
+/** error 为 undefined 表示这次成功，顺手清掉失败计数。 */
+function noteBackendOutcome(name: string, error?: string): void {
+  if (error === undefined) {
+    breaker.delete(name);
+    return;
+  }
+  const entry = breaker.get(name) ?? { streak: 0, blockedUntil: 0, reason: "" };
+  entry.streak += 1;
+  if (entry.streak >= BREAKER_STREAK && BREAKER_ERROR.test(error)) {
+    entry.blockedUntil = Date.now() + BREAKER_TTL_MS;
+    entry.reason = `已熔断（连续 ${entry.streak} 次失败：${error.slice(0, 60)}）`;
+    log(dim(`  [search] ${name} ${entry.reason}`));
+  }
+  breaker.set(name, entry);
 }
 
 // ---------------------------------------------------------------- Bing
@@ -403,13 +460,17 @@ const firecrawl: Backend = {
 /** 自研本地后端；Firecrawl 需要显式配置才参与，见 searchMode()。 */
 const LOCAL_BACKENDS: Readonly<Record<string, Backend>> = { baidu, bing, so360, duckduckgo, searxng };
 
+const DEFAULT_BACKENDS = "baidu,bing,so360";
+/** 主后端被风控/结果太少时启用的备用后端：不烧额度，代价只是多几秒。 */
+const DEFAULT_FALLBACK_BACKENDS = "duckduckgo";
+
 /**
  * 读取 SEARCH_BACKENDS（逗号分隔），默认 baidu + bing + so360。
  * Firecrawl 不再因为“配了 key”就无条件并跑——是并行还是按需补充，由 FIRECRAWL_SEARCH_MODE 决定，
  * 避免不管题目难不难都先烧一次额度。
  */
 export function enabledBackends(): Backend[] {
-  const names = (process.env.SEARCH_BACKENDS ?? "baidu,bing,so360")
+  const names = (process.env.SEARCH_BACKENDS ?? DEFAULT_BACKENDS)
     .split(",")
     .map((name) => name.trim().toLowerCase())
     .filter((name) => name.length > 0);
@@ -419,6 +480,23 @@ export function enabledBackends(): Backend[] {
     .filter((backend): backend is Backend => backend !== undefined);
 
   return picked.length > 0 ? picked : [baidu, bing, so360];
+}
+
+/**
+ * 备用后端：主后端被验证码按住时的第二条路。
+ * 只挑没跑过的后端，避免把同一批被风控的源再打一遍。
+ */
+export function fallbackBackends(used: readonly string[]): Backend[] {
+  const names = (process.env.SEARCH_FALLBACK_BACKENDS ?? DEFAULT_FALLBACK_BACKENDS)
+    .split(",")
+    .map((name) => name.trim().toLowerCase())
+    .filter((name) => name.length > 0 && name !== "firecrawl" && !used.includes(name))
+    // 已被熔断的后端不再当备用：备用通道的意义是“换一条路”，不是再撞一次墙
+    .filter((name) => blockedReason(name) === null);
+
+  return names
+    .map((name) => LOCAL_BACKENDS[name])
+    .filter((backend): backend is Backend => backend !== undefined);
 }
 
 /** 生效的检索模式：没 key / 关掉了 → off；显式列了 firecrawl → 并行；否则按需补一次。 */
@@ -493,9 +571,18 @@ function isRelevant(hit: Citation, tokens: readonly string[]): boolean {
 /** 只会给出字义、拼音、笔顺的字典站，答案类问题里基本没用，压低排序。 */
 const DICTIONARY_HOSTS = /(zdic\.net|hanyuguoxue\.com|hgcha\.com|zd\.iciba\.com|dict\.youdao\.com|cidian\.|zidian\.|hanyu\.baidu\.com|guoxuedashi\.)/i;
 
-/** 站内搜索页 / 频道列表页 / 分页：只有链接没有答案。 */
-function isListingUrl(url: string): boolean {
-  return /(\/search|\/titlesearch|\/so\?|\/s\?|[?&](q|query|keyword|kw|wd)=|\/list(?:[/?#]|$)|\/page\/\d+)/i.test(url);
+/** 站内搜索页：只有一堆链接、没有正文，抓下来纯浪费一次调用。 */
+function isSiteSearchUrl(url: string): boolean {
+  return /(\/search|\/titlesearch|\/so\?|\/s\?|[?&](q|query|keyword|kw|wd)=)/i.test(url);
+}
+
+/**
+ * 栏目列表页 / 分页：这类页面本身可能就是证据
+ * （数某时间段的通知条数时，答案就在列表页上），所以不丢弃，只降权，
+ * 让正文页排在前面，模型需要时还能看到栏目入口。
+ */
+function isColumnListingUrl(url: string): boolean {
+  return /(\/list(?:[/?#]|$)|list\.(?:htm|html|jsp|php)|[?&]page=\d+|\/page\/\d+|\/index\.(?:htm|html))/i.test(url);
 }
 
 function titleKey(title: string): string {
@@ -567,6 +654,8 @@ export function fuse(
       let score = item.score + (item.backends.size - 1) * 0.05;
       // 字典站给不了事实答案；站点首页里通常也没有具体数据
       if (DICTIONARY_HOSTS.test(item.url)) score *= 0.3;
+      // 栏目列表页保留但降权：正文页优先，需要数条数时模型仍能拿到栏目入口
+      if (isColumnListingUrl(item.url)) score *= 0.6;
       try {
         if (new URL(item.url).pathname.replace(/\/+$/, "") === "") score *= 0.7;
       } catch {
@@ -591,7 +680,8 @@ export function fuse(
         // 搜索引擎自己的跳转壳（Google 的 /goto、/url，DDG 的 /l），抓不到真页面
         if (/(^|\.)google\.[a-z.]+$/.test(host) || /(^|\.)googleusercontent\.com$/.test(host)) return false;
         if (host === "duckduckgo.com" && parsed.pathname.startsWith("/l")) return false;
-        return !isListingUrl(item.url);
+        // 站内搜索页没有正文；栏目列表页保留（见 isColumnListingUrl 的降权）
+        return !isSiteSearchUrl(item.url);
       } catch {
         return false;
       }
@@ -637,8 +727,10 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
   const limit = options.limit ?? 8;
   const timeoutMs = options.timeoutMs ?? SEARCH_TIMEOUT_MS;
   const queries = variantQueries(query);
-  const backends = enabledBackends();
-  const mode = searchMode(backends);
+  const configured = enabledBackends();
+  // 熔断过的后端这次不跑：既不浪费时间等超时，也免得把风控打得更死
+  const backends = configured.filter((backend) => blockedReason(backend.name) === null);
+  const mode = searchMode(configured);
   const cacheKey = `${queries.join("|")}::${limit}::${backends.map((backend) => backend.name).join(",")}::${mode}`;
 
   if (options.useCache !== false) {
@@ -649,7 +741,7 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
     }
   }
 
-  const tasks: Promise<{ backend: Backend; hits: Citation[]; ms: number; error?: string }>[] = [];
+  const tasks: Promise<WaveResult>[] = [];
   for (const backend of backends) {
     for (const [index, variant] of queries.entries()) {
       if (backend.onlyPrimaryVariant === true && index > 0) continue;
@@ -683,9 +775,63 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
     });
   }
 
+  // 记录每个后端这次的结果：连续失败（风控/超时/0 结果）累计两次就熔断，后续检索不再选它
+  for (const [name, value] of reports) noteBackendOutcome(name, value.ok ? undefined : value.error);
+  // 因熔断被跳过的后端也写进报告：模型要能看出“这次没结果是因为通道被封”，而不是“网上没有”
+  for (const backend of configured) {
+    const reason = blockedReason(backend.name);
+    if (reason !== null && !reports.has(backend.name)) {
+      reports.set(backend.name, { ok: false, count: 0, ms: 0, error: reason });
+    }
+  }
+
   let hits = fuse(contributions, limit, query);
 
-  // on_demand：本地后端没给出像样的结果时，才向 Firecrawl 补一次。
+  // 一级兜底：主后端全被风控、或者结果太少时，换备用后端再跑一轮（本地后端，不烧 Firecrawl 额度）。
+  // 只有真的“不行”才触发，正常题目不会多花这几秒。
+  const allPrimaryFailed = reports.size > 0 && [...reports.values()].every((item) => !item.ok);
+  if (allPrimaryFailed || hits.length < 3) {
+    const backups = fallbackBackends(configured.map((backend) => backend.name));
+    if (backups.length > 0) {
+      const backupTimeout = Math.max(4_000, Math.min(timeoutMs, 7_000));
+      const settledBackups = await Promise.all(
+        backups.flatMap((backend) => queries.map(async (variant): Promise<WaveResult> => {
+          const startedAt = Date.now();
+          try {
+            const list = await backend.run(variant, 10, backupTimeout, options.signal);
+            return { backend, hits: list, ms: Date.now() - startedAt };
+          } catch (error: unknown) {
+            return {
+              backend,
+              hits: [],
+              ms: Date.now() - startedAt,
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+        })),
+      );
+      for (const item of settledBackups) {
+        contributions.push({ backend: item.backend.name, weight: item.backend.weight, hits: item.hits });
+        const previous = reports.get(item.backend.name);
+        reports.set(item.backend.name, {
+          ok: (previous?.ok ?? false) || item.error === undefined,
+          count: (previous?.count ?? 0) + item.hits.length,
+          ms: Math.max(previous?.ms ?? 0, item.ms),
+          error: item.error ?? previous?.error,
+        });
+      }
+      const after = fuse(contributions, limit, query);
+      if (after.length > 0) hits = after;
+      // 备用后端的结果同样要进熔断账本：被打住的备用通道不该在下次检索里再撞一遍
+      for (const backend of backups) {
+        const stats = reports.get(backend.name);
+        if (stats !== undefined) noteBackendOutcome(backend.name, stats.ok ? undefined : stats.error);
+      }
+      log(dim(`  [search] 主后端不给力，备用后端 ${backups.map((item) => item.name).join("/")} 补到 ${after.length} 条`));
+    }
+  }
+
+  // 二级兜底：on_demand 模式下本地后端仍没给出像样的结果时，才向 Firecrawl 补一次。
   // 这里不预取、不批量补，也不在失败后重试——额度要留给真正需要的题。
   if (mode === "on_demand") {
     const localHits = contributions.reduce((sum, item) => sum + item.hits.length, 0);
@@ -713,7 +859,8 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
   };
 
   if (cache.size > 50) cache.clear();
-  cache.set(cacheKey, { at: Date.now(), report });
+  // 空结果不进缓存：否则同一题里后续检索会一直拿到“那次全网都不行”的旧报告
+  if (hits.length > 0) cache.set(cacheKey, { at: Date.now(), report });
 
   return report;
 }
@@ -725,10 +872,32 @@ export function describeBackends(report: SearchReport): string {
     .join(" · ");
 }
 
+/** 检索全砸了时给模型的换路建议：重点是“换一条路”，不是“再搜一遍同一句”。 */
+const NO_RESULT_ADVICE = [
+  "换路建议（不要重复同一个检索词）：",
+  "① 用 site:域名 限定到机构官网/期刊/学校；",
+  "② 直接抓该站的通知公告栏目、栏目分页或站内检索页；",
+  "③ 换英文关键词或机构英文名再检索；",
+  "④ 论文/期刊类问题可直接抓 Crossref（api.crossref.org/works?query.bibliographic=…）或 OpenAlex（api.openalex.org/works?search=…）的 JSON；",
+  "⑤ 抖音/知乎/公众号这类平台内容，改用第三方汇总文章或百科。",
+].join("\n");
+
+/** 所有本地搜索引擎都被验证码/风控按住时的说明：让模型别再换词，直接换通道。 */
+const ALL_BLOCKED_ADVICE = [
+  "所有本地搜索引擎都被验证码/风控拦截（后端状态见上），再换检索词大概率还是同一道墙。",
+  "现在请改为“直接抓取”模式：",
+  "① 抓你已经知道的页面（官网栏目页、机构通知页、百科词条、新闻正文）；",
+  "② 抓搜索引擎结果页或第三方阅读器代理（如 https://r.jina.ai/原链接）；",
+  "③ 平台内容（知乎/抖音/小红书）直接找转载、汇总文章或百科；",
+  "④ 已经有两三个可靠页面时，直接据此作答，不要继续耗检索额度。",
+].join("\n");
+
 /** 把融合结果渲染成给模型看的文本。 */
 export function renderHits(report: SearchReport): string {
   if (report.hits.length === 0) {
-    return `检索式「${report.query}」没有返回结果（后端状态：${describeBackends(report)}）。`;
+    const allFailed = report.backends.length > 0 && report.backends.every((item) => !item.ok);
+    return `检索式「${report.query}」没有返回结果（后端状态：${describeBackends(report)}）。\n`
+      + (allFailed ? ALL_BLOCKED_ADVICE : NO_RESULT_ADVICE);
   }
 
   const lines = report.hits.map((hit, index) => {
@@ -753,7 +922,7 @@ export function renderHits(report: SearchReport): string {
 
 export const webSearchTool: ToolDefinition = {
   name: "web_search",
-  description: "多搜索引擎（Bing、360 等）并行检索并按 RRF 融合，返回标题、链接、摘要。适合查最新事实、数字、新闻。",
+  description: "多搜索引擎（Bing、360 等）并行检索并按 RRF 融合，返回标题、链接、摘要。适合查最新事实、数字、新闻。某个后端被验证码/风控按住时会自动熔断并换备用通道（含 Firecrawl）；如果返回“所有后端都被拦截”，说明这条路暂时走不通，请改为直接抓已知页面（官网栏目页/百科/新闻），不要重复同一个检索词。",
   parameters: {
     type: "object",
     properties: {
@@ -777,6 +946,13 @@ export const webSearchTool: ToolDefinition = {
 
     ctx.log(`  后端状态: ${describeBackends(report)} · 融合后 ${report.hits.length} 条`);
 
+    const okBackends = report.backends.filter((backend) => backend.ok).length;
+    // usable=false 表示这次检索没换来任何可用结果（全被风控/0 命中），
+    // 上层据此退还检索额度，并触发“换来源”的自检提示
+    const usable = report.hits.length > 0 && okBackends > 0;
+    // 全部通道都失败：上层可以据此提前切到“直接抓取/材料作答”，不再空耗检索额度
+    const allBackendsFailed = report.backends.length > 0 && report.backends.every((backend) => !backend.ok);
+
     return {
       text: renderHits(report),
       citations: report.hits.map((hit) => ({
@@ -790,6 +966,9 @@ export const webSearchTool: ToolDefinition = {
         queries: report.queries,
         backends: report.backends,
         hits: report.hits.length,
+        okBackends,
+        usable,
+        allBackendsFailed,
       },
     };
   },
