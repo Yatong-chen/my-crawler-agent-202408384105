@@ -6,7 +6,7 @@
  *
  * 行为：
  *   1. 用平台给的 baseurl/key 建模型客户端；
- *   2. 走真正的 MinimalAgent：预检索 → 工具循环（web_search / web_fetch）→ 最终答案；
+ *   2. 走真正的 MinimalAgent：模型自己检索 → 工具循环（web_search / web_fetch）→ 最终答案；
  *   3. 把过程写进 trace（绝对路径 .jsonl），答案写 answer.txt；
  *   4. 在 stdout 输出机器可解析的 <hb_result> 块，诊断日志一律走 stderr。
  */
@@ -80,7 +80,7 @@ function finalize(answer: string): void {
   if (finished) return;
   finished = true;
 
-  const text = answer.trim().length > 0 ? answer.trim() : "未检索到可靠来源，暂无法给出结论。";
+  const text = answer.trim().length > 0 ? answer.trim() : "无法确定";
 
   // 产物：写失败就不提交，避免平台读到不可读的文件
   const outputs: { path: string; content: string }[] = [];
@@ -131,11 +131,7 @@ async function main(): Promise<void> {
   for (const tool of createTools()) agent.registerTool(tool);
 
   try {
-    const result = await agent.run(args.prompt, {
-      budgetMs,
-      prefetch: true,
-      prefetchLimit: 8,
-    });
+    const result = await agent.run(args.prompt, { budgetMs });
     currentAnswer = result.answer;
     log(`[runner] 完成 ${result.elapsedMs}ms · 模型轮次 ${result.steps} · 工具 ${result.toolCalls} 次 · 来源 ${result.citations.length} 条`);
     finalize(result.answer);

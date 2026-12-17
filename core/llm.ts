@@ -69,7 +69,7 @@ export interface LlmReply {
 
 export interface ChatOptions {
   readonly tools?: readonly unknown[];
-  readonly toolChoice?: "auto" | "none";
+  readonly toolChoice?: "auto" | "none" | "required";
   readonly timeoutMs?: number;
   readonly temperature?: number;
   readonly signal?: AbortSignal;

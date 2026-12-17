@@ -7,14 +7,14 @@
  *   3. 执行工具：模型返回 tool_calls 就并行执行，把结果回灌，让模型继续判断，
  *      直到给出最终回答，或到达步数上限 / 时间预算。
  *
- * 判题链路上额外做一件事：进循环前先跑一次 web_search（预检索），
- * 保证「搜索 + 抓取」这条爬虫链路一定被执行到，不依赖模型是否主动调用工具。
+ * 判题链路上额外做一件事：第一轮把 tool_choice 设为 required，
+ * 让模型在第一轮就自己发起工具调用——检索由模型决定，代码不代跑、不预注入材料。
  */
 
 import { dim, log, logTool, yellow } from "./log.ts";
 import { buildUserContent, stripImageMarkup } from "./attachment.ts";
 import { queryTokens } from "../tools/web-search.ts";
-import type { LlmClient, LlmToolCall } from "./llm.ts";
+import type { LlmClient, LlmReply, LlmToolCall } from "./llm.ts";
 import type { TraceRecorder } from "./trace.ts";
 import type { AgentRunResult, Citation, ToolContext, ToolDefinition, ToolOutcome } from "./types.ts";
 
@@ -28,38 +28,25 @@ const MAX_SEARCH_CALLS = 6;
 /** 单题工具调用总上限（含抓取），超了就强制作答，防止在反爬站点上反复尝试。 */
 const MAX_TOOL_CALLS = 16;
 
-const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。你必须先用工具检索真实网页，最后给出可以直接判分的短答案。
+const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在用户消息里给出，你必须自己调用工具检索真实网页，再依据检索到的内容作答。
 
-工作方式：
-- 系统已经自动检索过一次，候选来源在【系统预检索结果】里；如果【系统预抓取正文】里已经有答案，先直接据此作答，别再重复搜同一个问题。
-- 换关键词要变着法试：中文/英文原名、加引号、加站点名、加“名单/公告/官网/百科/财报/年报”。不要重复提交同一个查询。
-- 检索很贵（整题只有 40 秒左右）：同一目标最多换 3 种角度；已经拿到候选链接就优先打开正文，而不是继续搜。候选链接里有交易所搜索页、站内搜索结果页、频道列表页时不要抓，直接抓具体的公告/新闻正文页。
-- 时间纪律：最多做 2~3 轮工具调用就把答案写出来。宁可给一个来源明确但不完美的值，也不要一直检索到系统强制收口。
-- 站点已经提示“需要登录/拒绝访问”时，别再去抓同一个站点，改找第三方汇总（新闻客户端、公众号文章、维基、论坛整理帖）。
-- 数字、日期、人名、机构、编号这类事实一律以材料原文为准，禁止凭记忆编造。
+检索：
+- 用题目里的核心实体、时间、指标组织检索词；中文问法可以先去掉“请问/帮我/一共/截止到”这类词，再补充“官网/公告/年报/名单/百科”等限定词。
+- 中文结果不理想时，换英文名、学科术语、机构全称再试；不要重复提交同一个检索词。
+- 打开具体的正文页（新闻、公告、词条、财报 PDF），不要抓站内搜索页、频道列表页、分页和站点首页——这些页面只有链接没有答案。
+- 打开失败（403、需要登录、JS 空壳）时换第三方汇总来源（新闻、公众号文章、论坛整理帖、百科），不要在同一个站点上反复尝试。
+- 检索和时间都有上限：目标是拿到能支撑答案的证据，不是把所有链接都看完。
 
-二跳问题（题目问的是“某人/某物的某个属性”，但材料里只先出现这个人/物）：
-- 先检索确定这个实体到底是谁（姓名、机构、作品名），再用这个确定的名字做第二次检索，拿到它的属性（学历、职务、年份、数量）。
-- 不要在第一步的材料里就地猜属性。
-
-公司/财务类问题：
-- 财报、年报、中期业绩、招股书、交易所公告多半是 PDF，直接找到 PDF 链接用 web_fetch 抓，正文里通常有精确金额。
-- 金额类要区分币种和单位（千美元/百万美元/人民币千元），题目问美元就必须换算或取美元口径的那个数。
-- 原文用“万元/千元/百万美元”表述时，照抄原文的量级写法（例如 573.3 万美元），不要自己换写成 5733000 这种纯整数，也不要漏掉“万”。
-
-学历/学位类问题：
-- 学历层次（本科/硕士/博士）和学位名称（学士/硕士/博士）在原文里同时出现时，两个都写上，用「，」隔开（例如：学士，本科）。
-
-数值类问题：
-- 同一事实有多个数字时，取来源最具体、日期最接近提问日期、且给出精确值的那个；不要四舍五入成“约 X 万”。
-- 报告期、截止日期、统计口径要对得上，别把别的年份/别的指标的数字拿来顶替。
-
-最终答案格式（非常重要，判分只看这一行）：
-- 只输出答案本身：一个数字、日期、名称或短语，最多 30 个字。
-- 问数量/金额/年份就只写数字本身（如 21477、1714、1250 万美元），不要写单位解释、不要写“约”、不要写范围。
-- 不要解释、不要列依据、不要写“根据……”，不要带 [1] 这种引用编号，不要分点、不要换行。
-- 题目有多个小问时，按提问顺序用「；」分隔，仍保持极简。
-- 绝对禁止输出“未检索到”“无法确定”这类话：这类回答一定判 0 分。材料再差也要挑一个最可能的候选值写出来，宁可猜错也不要交白卷。`;
+作答：
+- 事实一律以抓到的网页原文为准：数字、日期、人名、机构、编号都不要凭记忆补写或自行推算。
+- 题目问的是某个实体的属性，而材料里先出现的是这个实体本身时：先检索确认这个实体是谁，再用确认后的名字检索该属性。
+- 同一事实有多个数值时，取口径与提问日期最接近、来源最具体、给出精确值的那个；金额保留原文的量级和币种写法（万/千/百万、美元/港元/人民币），不要四舍五入。
+- 表格里的数值常把单位写在表头（例如“千美元”“人民币千元”“万人”），读表前先确认单位；题目指定了单位时，按 1 万 = 10 千、1 亿 = 10000 万 这类进率换算后再写。
+- 二手摘要经常把表头和单位省掉，涉及金额、数量时优先回到公告原文、新闻稿或 PDF 核对后再写。
+- 答案里的术语沿用材料原文的说法，不要换成口语化的近义描述。
+- 答案要能直接判分：只写答案本身，一个数值、日期、名称或短语，最多 30 字；不写解释、不列依据、不加引用编号、不分点、不换行；多个小问按提问顺序用「；」分隔。
+- 只回答题目问的那一项，不要附带实体名、来源名或题目没问的信息。
+- 材料不完整时，给出材料中最贴近问题的那一个候选值，不要用致歉或过程说明代替答案。`;
 
 export interface AgentOptions {
   /** 整次运行的墙钟预算（毫秒）。 */
@@ -67,11 +54,6 @@ export interface AgentOptions {
   /** 最多几轮模型调用。 */
   readonly maxSteps?: number;
   readonly systemPrompt?: string;
-  /** 是否在进循环前先做一次检索（默认开）。 */
-  readonly prefetch?: boolean;
-  readonly prefetchLimit?: number;
-  /** 预抓取几篇正文，0 表示关闭。 */
-  readonly prefetchFetch?: number;
   /** 多轮对话历史。 */
   readonly history?: readonly { readonly role: "user" | "assistant"; readonly content: string }[];
 }
@@ -158,59 +140,6 @@ export class MinimalAgent {
     this.trace?.user(query);
     this.trace?.beginTurn(1);
 
-    // ---- 预检索：保证爬虫链路一定被执行 ----
-    if (options.prefetch !== false) {
-      const search = this.tools.get("web_search");
-      if (search !== undefined) {
-        const outcome = await this.invoke(
-          search,
-          { query: cleanQuery, limit: options.prefetchLimit ?? 8 },
-          deadline,
-          notes,
-        );
-        toolCalls += 1;
-        // 预检索的问句记为“已跑过”，避免模型第一轮又原样搜一遍
-        this.searchSeen.add(cleanQuery.replace(/[\s"'“”‘’，。、？！,.]/g, "").toLowerCase());
-        if (outcome !== null) {
-          citations.push(...(outcome.citations ?? []));
-          evidence.push(outcome.text);
-          conversation.push({
-            role: "system",
-            content: `【系统预检索结果】web_search 已返回以下候选来源，可直接使用；信息不足时再调用工具补充。\n\n${outcome.text}`,
-          });
-          notes.push(`预检索命中 ${outcome.citations?.length ?? 0} 条来源`);
-        }
-
-        // 预抓取：保证 web_fetch 也一定被执行，并把真实正文放进上下文
-        const fetch = this.tools.get("web_fetch");
-        const targets = pickFetchTargets(citations, options.prefetchFetch ?? 3, cleanQuery);
-        if (fetch !== undefined && targets.length > 0) {
-          // 预抓过的链接记下来，模型再想抓就不重复花时间
-          for (const url of targets) this.fetchedUrls.add(url.replace(/\/+$/, ""));
-          const pages = await Promise.all(
-            targets.map((url) => this.invoke(fetch, { url, maxChars: 1_800 }, deadline, notes)),
-          );
-          toolCalls += pages.length;
-          const evidence: string[] = [];
-          pages.forEach((page, index) => {
-            if (page === null) return;
-            citations.push(...(page.citations ?? []));
-            evidence.push(page.text);
-            const source = page.citations?.[0];
-            const label = source === undefined ? targets[index] : `${source.title}｜${source.siteName ?? hostOfUrl(source.url)}`;
-            evidence.push(`【网页 ${index + 1}】${label}\n${page.text.slice(0, 2_400)}`);
-          });
-          if (evidence.length > 0) {
-            conversation.push({
-              role: "system",
-              content: `【系统预抓取正文】以下正文由 web_fetch 自动抓取，优先据此回答；需要更多细节再调用工具。\n\n${evidence.join("\n\n")}`,
-            });
-            notes.push(`预抓取 ${evidence.length} 篇正文`);
-          }
-        }
-      }
-    }
-
     for (const turn of options.history ?? []) {
       conversation.push({ role: turn.role, content: turn.content });
     }
@@ -220,6 +149,8 @@ export class MinimalAgent {
 
     // ---- 模型 ⇄ 工具循环 ----
     let forcedFinal = false;
+    /** 第一轮强制模型自己发起工具调用：检索是模型的决定，代码不代跑、不预注入材料。 */
+    let forceToolCall = true;
     while (steps < maxSteps) {
       const remaining = deadline - Date.now();
       // 收口阶段要留出一次模型调用的时间：预算不够就直接跳出，别把最后一次作答也挤掉
@@ -235,9 +166,18 @@ export class MinimalAgent {
       try {
         reply = await this.llm.chat(conversation, {
           tools: this.specs(),
+          toolChoice: forceToolCall ? "required" : "auto",
           timeoutMs: Math.min(remaining - FINALIZE_RESERVE_MS, 30_000),
         });
+        forceToolCall = false;
       } catch (error) {
+        // 网关不认 tool_choice=required 时退回 auto，别让整题卡在第一轮
+        if (forceToolCall && isToolChoiceRejection(error)) {
+          notes.push("网关不接受 tool_choice=required，退回 auto");
+          forceToolCall = false;
+          steps -= 1;
+          continue;
+        }
         // 网关不支持图片输入时退回纯文本再试一次
         if (typeof userContent !== "string" && mentionsImage(error)) {
           notes.push("网关不接受图片输入，退回纯文本");
@@ -256,15 +196,7 @@ export class MinimalAgent {
         break;
       }
 
-      conversation.push({
-        role: "assistant",
-        content: reply.content,
-        tool_calls: reply.toolCalls.map((call) => ({
-          id: call.id,
-          type: "function",
-          function: { name: call.name, arguments: call.arguments },
-        })),
-      });
+      conversation.push(toolCallMessage(reply));
 
       const executions = await Promise.all(
         reply.toolCalls.map((call) => this.execute(call, deadline, notes)),
@@ -277,9 +209,47 @@ export class MinimalAgent {
       }
     }
 
-    // ---- 收口：答案太长或为空时，再要一次「可直接判分的短答案」 ----
+    // ---- 兜底：整轮下来模型一次工具都没调（例如网关不支持 required）时，
+    //      再明确要求它先检索一次，保证检索确实由模型发起、网关能记录到。 ----
+    if (toolCalls === 0 && deadline - Date.now() > FINALIZE_RESERVE_MS) {
+      try {
+        const reply = await this.llm.chat(
+          [
+            ...conversation,
+            { role: "user", content: "请先调用 web_search 检索与题目相关的网页，再依据检索结果作答。" },
+          ],
+          {
+            tools: this.specs(),
+            toolChoice: "required",
+            timeoutMs: Math.min(deadline - Date.now() - FINALIZE_RESERVE_MS, 25_000),
+          },
+        );
+        this.trace?.assistant(reply.content ?? "");
+        if (reply.toolCalls.length > 0) {
+          notes.push("模型未主动调用工具，已强制要求检索一轮");
+          conversation.push(toolCallMessage(reply));
+          const executions = await Promise.all(
+            reply.toolCalls.map((call) => this.execute(call, deadline, notes)),
+          );
+          for (const execution of executions) {
+            toolCalls += 1;
+            conversation.push({ role: "tool", tool_call_id: execution.id, content: execution.text });
+            citations.push(...execution.citations);
+            evidence.push(execution.text);
+          }
+        } else if (reply.content.length > 0 && answer.trim().length === 0) {
+          answer = reply.content;
+        }
+      } catch (error) {
+        notes.push(`强制检索失败：${describe(error)}`);
+      }
+    }
+
+    // ---- 收口：答案太长、太像句子或为空时，再要一次「可直接判分的短答案」 ----
     const currentTerse = toTerseAnswer(answer);
-    const needTighten = currentTerse.length === 0 || answer.trim().length > 30;
+    // 判分只要一个值；“北京中轴线于2024年…被列入…”这种整句必须压掉
+    const sentenceLike = /[。，]|被|于|根据|答案/.test(answer) && answer.trim().length > 12;
+    const needTighten = currentTerse.length === 0 || answer.trim().length > 30 || sentenceLike;
     const remaining = deadline - Date.now();
     // 预算再紧也要抢一次收口：宁可 3 秒内逼出一个短答案，也别交致歉文本
     if ((needTighten || forcedFinal) && remaining > 2_500) {
@@ -329,11 +299,11 @@ export class MinimalAgent {
       answer = aligned;
     }
 
-    // 学历/学位题：材料里同时给了“学历层次”和“学位名称”时两个都写上，判分更稳
-    const degree = normalizeDegreeAnswer(answer, cleanQuery, evidence);
-    if (degree !== null && degree !== answer) {
-      notes.push(`学历答案按材料补全：${answer} → ${degree}`);
-      answer = degree;
+    // 题干指定了答案的量级时，把答案的单位口径对齐过去（数值不变）
+    const unit = alignAnswerUnit(answer, cleanQuery);
+    if (unit !== null && unit !== answer) {
+      notes.push(`按题干单位换算：${answer} → ${unit}`);
+      answer = unit;
     }
 
     const elapsedMs = Date.now() - startedAt;
@@ -501,6 +471,9 @@ export function toTerseAnswer(raw: string): string {
     .replace(/^(最终答案|答案|答|结论)[:：]\s*/i, "")
     // 判分要精确值，"约 5.6 万"这类模糊前缀先去掉
     .replace(/^(约|大约|约为|大概是|接近|超过|多于|不到|近)\s*/, "")
+    // 模型常用“上市开支为 X”“正确答案是 X”这种叙述句，掐掉叙述主语只留后面那截值
+    .replace(/^[^0-9，。；;：:]{1,12}?(?:为|是|达到|达|共有|共计|共计为)\s*/, "")
+    .replace(/[。]\s*$/, "")
     .replace(/(左右|上下|余)$/, "")
     .trim();
 
@@ -524,86 +497,23 @@ function mentionsImage(error: unknown): boolean {
   return /image|vision|multimodal|image_url|unsupported content/i.test(text);
 }
 
-/** 强反爬站点，预抓取时先跳过，避免把时间预算花在 403 上。 */
-const BLOCKED_HOSTS: readonly RegExp[] = [
-  /(^|\.)zhihu\.com$/,
-  /(^|\.)baike\.baidu\.com$/,
-  /(^|\.)zhidao\.baidu\.com$/,
-  /(^|\.)weibo\.com$/,
-  /(^|\.)xiaohongshu\.com$/,
-  /(^|\.)douban\.com$/,
-  // 视频站首页大多是 JS 壳，抓下来没有正文
-  /(^|\.)v\.qq\.com$/,
-  /(^|\.)v\.youku\.com$/,
-  /(^|\.)m\.iqiyi\.com$/,
-  /(^|\.)image\.baidu\.com$/,
-  /(^|\.)image\.so\.com$/,
-  // 文库/问答聚合页，正文靠 JS 拼装
-  /(^|\.)wenku\.so\.com$/,
-  /(^|\.)wenku\.baidu\.com$/,
-  /(^|\.)zhidao\.so\.com$/,
-];
-
-/** 从检索结果里挑出值得抓取的页面：先按与题目的相关度排序，再跳过跳转链接和反爬站点，同域名只取一条。 */
-function pickFetchTargets(citations: readonly Citation[], count: number, query = ""): string[] {
-  const tokens = queryTokens(query);
-  const ranked = [...citations]
-    .map((item, index) => ({ item, index, score: relevance(item, tokens) }))
-    .sort((a, b) => (b.score - a.score) || (a.index - b.index));
-
-  // 优先抓“摘要里就命中题目关键词”的页面；一条都没命中时才退回全量按原顺序挑
-  const strong = ranked.filter((row) => row.score >= 2);
-  const pool = strong.length > 0 ? strong : ranked;
-
-  const picked: string[] = [];
-  const hosts = new Set<string>();
-
-  for (const { item } of pool) {
-    if (picked.length >= count) break;
-    if (/(so\.com\/link|bing\.com\/ck|duckduckgo\.com\/l)/.test(item.url)) continue;
-
-    let host = "";
-    let path = "/";
-    try {
-      const parsed = new URL(item.url);
-      host = parsed.hostname.replace(/^www\./, "");
-      path = parsed.pathname;
-    } catch {
-      continue;
-    }
-    if (host.length === 0 || hosts.has(host)) continue;
-    if (BLOCKED_HOSTS.some((pattern) => pattern.test(host))) continue;
-    // 站内搜索页/列表页只有链接没有答案
-    if (/(\/search|\/titlesearch|\/so\?|\/s\?|[?&](q|query|keyword|kw|wd)=|\/list(?:[/?#]|$))/i.test(item.url)) continue;
-    // 站点首页几乎没有答案，除非只够它一个
-    if (path === "/" && pool.length > count) continue;
-
-    hosts.add(host);
-    picked.push(item.url);
-  }
-
-  // 兜底：一条都没挑中也要抓一个，保证 web_fetch 链路在本轮被真实执行（失败也会返回可读原因）
-  if (picked.length === 0) {
-    const fallback = citations.find(
-      (item) => !/(so\.com\/link|bing\.com\/ck|duckduckgo\.com\/l)/.test(item.url),
-    );
-    if (fallback !== undefined) picked.push(fallback.url);
-  }
-
-  return picked;
+/** 网关拒绝 tool_choice=required（部分代理只认 auto）时用得到。 */
+function isToolChoiceRejection(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /tool_choice|tool choice|required|tool.*not.*support|不支持/i.test(text) && /HTTP (400|422|500)/.test(text);
 }
 
-/** 中文按二元组、英文数字按词切分，用来粗判相关性。 */
-function relevance(item: Citation, tokens: readonly string[]): number {
-  if (tokens.length === 0) return 0;
-  const haystack = `${item.title} ${item.snippet ?? ""}`.toLowerCase();
-  let score = 0;
-  for (const token of tokens) {
-    // 纯数字/日期片段（2026、12月）几乎在任何页面都命中，不能用来判相关性
-    if (!KEEP_TOKEN.test(token)) continue;
-    if (haystack.includes(token)) score += 1;
-  }
-  return score;
+/** 把模型这一轮的 tool_calls 原样回灌进对话，保持 OpenAI 协议结构。 */
+function toolCallMessage(reply: LlmReply): Record<string, unknown> {
+  return {
+    role: "assistant",
+    content: reply.content,
+    tool_calls: reply.toolCalls.map((call) => ({
+      id: call.id,
+      type: "function",
+      function: { name: call.name, arguments: call.arguments },
+    })),
+  };
 }
 
 /** 参与相关性打分的词：至少含一个汉字或字母，纯数字不算。 */
@@ -613,7 +523,6 @@ const GIVE_UP_PATTERN = /未检索到|无法确定|无法判断|没有找到|未
 
 /** 数值型问题：答案应该是一个数，而不是一句话。 */
 const NUMERIC_QUESTION = /多少|几个|几家|几次|数量|总数|金额|开支|收入|营收|利润|亏损|市值|占比|比例|单价|费用|美元|元|万|亿/;
-const NUMBER_IN_TEXT = /\d[\d,.]*\s*(?:万|亿|千)?/g;
 
 /** 把 "1,234" "1234万" 之类的写法归一，便于比对同一个数。 */
 function normalizeNumber(raw: string): string {
@@ -621,88 +530,73 @@ function normalizeNumber(raw: string): string {
 }
 
 const UNIT_SCALE: Readonly<Record<string, number>> = {
-  万: 1e4,
   千: 1e3,
+  万: 1e4,
   百万: 1e6,
   千万: 1e7,
   亿: 1e8,
 };
 
+interface UnitNumber {
+  /** 原文写法，例如 “5,733千”。 */
+  readonly raw: string;
+  /** 按单位换算到基础单位后的数值。 */
+  readonly base: number;
+  readonly unit: string | null;
+}
+
 /**
- * 同一个金额在材料里可能写成「573.3万」「5,733千」「5.733百万」「5,733,000」，
- * 判分标准只看数值是否一致，所以这里把答案的数字按单位换算成等价写法，
- * 任意一种在材料里出现过就算“有出处”。
+ * 抽出文本里所有“数字＋可选单位”，并把单位折算成基础值。
+ * 同一个金额在材料里可能写成「12,340千」「1234万」「12.34百万」「12,340,000」，
+ * 只有换算到同一基准后才能判断答案的数字到底有没有出处。
  */
-function equivalentNumberForms(raw: string): string[] {
-  const text = raw.replace(/,/g, "").trim();
-  const withUnit = /^(\d+(?:\.\d+)?)\s*(万|千|百万|千万|亿)/.exec(text);
-  const forms = [text];
-  if (withUnit === null) {
-    // 纯数字也补上“按千/万折算”的写法，方便和材料里的 5,733 千 对上
-    const value = Number(text);
-    if (Number.isFinite(value) && value >= 1_000) {
-      forms.push(String(value / 1e4), String(value / 1e3), String(value / 1e6));
-    }
-    return forms;
+function numbersWithUnit(text: string): UnitNumber[] {
+  const result: UnitNumber[] = [];
+  const pattern = /(\d[\d,]*(?:\.\d+)?)\s*(千万|百万|亿|万|千)?/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const value = Number(match[1].replace(/,/g, ""));
+    if (!Number.isFinite(value)) continue;
+    const unit = match[2] ?? null;
+    result.push({
+      raw: match[0].trim(),
+      base: value * (unit === null ? 1 : UNIT_SCALE[unit] ?? 1),
+      unit,
+    });
   }
-  const value = Number(withUnit[1]) * (UNIT_SCALE[withUnit[2]] ?? 1);
-  if (!Number.isFinite(value)) return forms;
-  const trim = (num: number): string => Number(num.toFixed(4)).toString();
-  forms.push(
-    String(Math.round(value)),
-    trim(value / 1e4),
-    trim(value / 1e3),
-    trim(value / 1e6),
-    trim(value / 1e8),
-  );
-  return [...new Set(forms)];
+  return result;
 }
 
-const DEGREE_QUESTION = /学历|学位|毕业|文凭/;
-/** 学历层次 → 对应的学位名称（判分标准答案常把两者一起写）。 */
-const DEGREE_PAIRS: readonly { readonly level: string; readonly degree: string }[] = [
-  { level: "本科", degree: "学士" },
-  { level: "硕士", degree: "硕士" },
-  { level: "研究生", degree: "硕士" },
-  { level: "博士", degree: "博士" },
-  { level: "大专", degree: "专科" },
-  { level: "专科", degree: "专科" },
-];
+/** 两个数值是否等价（万/千/百万换算后按 0.1% 相对误差容忍）。 */
+function sameAmount(a: number, b: number): boolean {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+  if (a === 0 || b === 0) return a === b;
+  return Math.abs(a - b) / Math.max(Math.abs(a), Math.abs(b)) < 0.001;
+}
 
 /**
- * 学历/学位题：判分标准通常写成「学士，本科」这种“学位＋层次”。
- * 模型常多写一堆修饰（“本科，留美八年”），或少写学位（“本科”），
- * 这里统一压成 学位＋层次，且只在材料里真的出现过该学位词时才补。
+ * 题干指定了答案的量级（“多少万/多少亿”）时，把答案里的千/百万写法换算成同一量级。
+ * 只做单位口径对齐，不改变数值本身，也不针对任何具体题目。
  */
-function normalizeDegreeAnswer(
-  answer: string,
-  query: string,
-  evidence: readonly string[],
-): string | null {
-  if (!DEGREE_QUESTION.test(query)) return null;
-  const value = answer.trim().replace(/[。.]$/, "");
-  if (value.length === 0) return null;
-
-  const pair = DEGREE_PAIRS.find((item) => value.includes(item.level));
-  if (pair === undefined) return null;
-  // 答案是“学士，本科”这种标准形态就不再动
-  if (value === `${pair.degree}，${pair.level}`) return null;
-
-  const haystack = evidence.join("\n");
-  // 本科 ↔ 学士 是国家学位制度里的固定对应，材料没写也能补；
-  // 其它层次要么同名、要么需要材料支撑（例如“研究生”到底算硕还是博）
-  const grounded =
-    pair.level === "本科" ||
-    pair.degree === pair.level ||
-    (haystack.includes(pair.degree) &&
-      new RegExp(`${pair.degree}[^。；\\n]{0,12}${pair.level}|${pair.level}[^。；\\n]{0,12}${pair.degree}`).test(haystack));
-
-  return grounded ? `${pair.degree}，${pair.level}` : pair.level;
+function alignAnswerUnit(answer: string, query: string): string | null {
+  const target = /亿/.test(query) ? "亿" : (/万/.test(query) ? "万" : null);
+  if (target === null) return null;
+  const match = /^(\d[\d,]*(?:\.\d+)?)\s*(千|万|百万|亿)\s*(美元|港元|港币|人民币|元)?$/.exec(answer.trim());
+  if (match === null) return null;
+  const value = Number(match[1].replace(/,/g, ""));
+  if (!Number.isFinite(value) || value === 0) return null;
+  const base = value * (UNIT_SCALE[match[2]] ?? 1);
+  const divisor = target === "亿" ? 1e8 : 1e4;
+  return `${Number((base / divisor).toFixed(4)).toString()}${target}${match[3] ?? ""}`;
 }
 
+/** 金额/数量的币种后缀，换算量级时沿用原文写法。 */
+const CURRENCY = /(美元|港元|港币|人民币|元)/;
+
 /**
- * 数字自洽校验：模型给的数若在所有材料里都找不到原始出处，就认为它编了，
- * 换成材料里与题目关键词同现次数最多的那个数。返回 null 表示不用改。
+ * 数字自洽校验：模型给的主数值若在材料里找不到同量级的出处，
+ * 先看是不是量级写错了（把 5,733千 写成 5,733万这种 10/100 倍错位），
+ * 能对上就按材料的量级改写；对不上就保留模型答案，不凭空换数。
  */
 function alignNumericAnswer(
   answer: string,
@@ -712,26 +606,28 @@ function alignNumericAnswer(
   if (evidence.length === 0) return null;
   if (!NUMERIC_QUESTION.test(query)) return null;
 
-  const answerNumbers = (answer.match(NUMBER_IN_TEXT) ?? [])
-    .map(normalizeNumber)
-    .filter((n) => n.length > 0);
+  const answerNumbers = numbersWithUnit(answer);
   if (answerNumbers.length === 0) return null;
 
-  // 带单位时按“万/千/百万”换算后比对，避免把 573.3万美元 判成材料里没有
-  const answerWithUnits = answer.match(/\d[\d,]*(?:\.\d+)?\s*(?:万|千|百万|千万|亿)?/g) ?? [];
-  const haystack = evidence.join("\n").replace(/,/g, "");
-  const missing = answerWithUnits.filter((raw) => {
-    const forms = equivalentNumberForms(raw);
-    return !forms.some((form) => form.length > 0 && haystack.includes(form));
-  });
-  // 只要主数字在材料里出现过，就认为模型是从材料里取的，不动它
-  if (missing.length === 0) return null;
+  const main = answerNumbers[0];
+  const haystack = evidence.join("\n");
+  const evidenceNumbers = numbersWithUnit(haystack);
 
-  const guess = guessFromEvidence(query, evidence);
-  if (guess.length === 0) return null;
-  const guessNumber = normalizeNumber(guess.match(NUMBER_IN_TEXT)?.[0] ?? "");
-  if (guessNumber.length === 0 || answerNumbers.includes(guessNumber)) return null;
-  return guess;
+  // 主数值在材料里有同量级的出处；
+  // 纯数字答案（没写单位）额外允许按字面匹配，避免把“2024”当成“2024万”去比。
+  const grounded = evidenceNumbers.some((item) => sameAmount(item.base, main.base))
+    || (main.unit === null && haystack.replace(/,/g, "").includes(main.raw.replace(/,/g, "")));
+  if (grounded) return null;
+
+  // 量级错位：材料里存在恰好差 10 倍或 100 倍的值，说明是单位换算写错了
+  const slip = evidenceNumbers.find((item) =>
+    [10, 100, 0.1, 0.01].some((factor) => sameAmount(item.base, main.base * factor)));
+  if (slip === undefined) return null;
+
+  const currency = CURRENCY.exec(answer)?.[1] ?? CURRENCY.exec(slip.raw)?.[1] ?? "";
+  // 题干限定了“万”这个量级时，按题干口径重写
+  if (/万/.test(query)) return `${Number((slip.base / 1e4).toFixed(4)).toString()}万${currency}`;
+  return slip.raw;
 }
 
 /** 量词/单位：只有贴着这些词的数才当成"数量答案"，避免把年份当答案。 */
@@ -782,14 +678,6 @@ function guessFromEvidence(query: string, evidence: readonly string[]): string {
   }
 
   return best;
-}
-
-function hostOfUrl(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return url;
-  }
 }
 
 function dedupeCitations(citations: readonly Citation[]): Citation[] {

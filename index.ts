@@ -136,7 +136,6 @@ async function main(): Promise<void> {
     try {
       const result = await agent.run(question, {
         budgetMs: INTERACTIVE_BUDGET_MS,
-        prefetch: true,
         history,
       });
       stopSpinner();
