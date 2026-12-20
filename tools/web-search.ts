@@ -55,6 +55,8 @@ interface WaveResult {
   readonly hits: readonly Citation[];
   readonly ms: number;
   readonly error?: string;
+  /** 被“软截止”截断的请求：既不算成功也不算失败，不进熔断账本。 */
+  readonly soft?: boolean;
 }
 
 function clip(text: string): string | null {
@@ -722,6 +724,44 @@ function needsSupplement(
   return fused.length < 3;
 }
 
+/** 把外部（工具级 deadline）信号转发到本次检索自己的 controller 上。 */
+function linkAbort(controller: AbortController, external?: AbortSignal): AbortSignal {
+  if (external !== undefined) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+  return controller.signal;
+}
+
+/**
+ * 等一批请求，但最多等 capMs。
+ * 到点后调用 onExpire（中止剩下的请求），把已经回来的结果原样返回，
+ * 未回来/被中止的不出现在结果里——它们既不算成功也不算失败。
+ */
+async function settleWithSoftCap(
+  tasks: readonly Promise<WaveResult>[],
+  capMs: number,
+  onExpire: () => void,
+): Promise<WaveResult[]> {
+  if (tasks.length === 0) return [];
+  const outcomes: (WaveResult | undefined)[] = new Array<WaveResult | undefined>(tasks.length).fill(undefined);
+  const trackers = tasks.map((task, index) => task.then((value) => { outcomes[index] = value; }));
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      onExpire();
+      resolve();
+    }, capMs);
+  });
+
+  await Promise.race([Promise.all(trackers), cap]);
+  if (timer !== undefined) clearTimeout(timer);
+  // 被中止的请求还需要一小会儿把 catch 回调跑完，结果才齐
+  await Promise.allSettled(trackers);
+  return outcomes.filter((item): item is WaveResult => item !== undefined);
+}
+
 /** 多后端并行检索 + 融合；Firecrawl 按 FIRECRAWL_SEARCH_MODE 决定是否参与。 */
 export async function multiSearch(query: string, options: MultiSearchOptions = {}): Promise<SearchReport> {
   const limit = options.limit ?? 8;
@@ -742,29 +782,47 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
   }
 
   const tasks: Promise<WaveResult>[] = [];
+  /**
+   * 软截止：一次检索是“所有后端都回来才算完”，而百度遇到风控页经常要 9s，
+   * 整次检索就被最慢的那个后端拖住——单题只有 30 多秒，这几乎等于少做一轮取证。
+   * 所以给它一个软上限：到点就用已经回来的结果融合，剩下的请求直接中止、且不计入熔断账本。
+   */
+  const softCapMs = Math.max(3_000, Math.min(timeoutMs, 6_000));
+  const softCtl = new AbortController();
+  const linkedSignal = linkAbort(softCtl, options.signal);
+  let softExpired = false;
+
   for (const backend of backends) {
     for (const [index, variant] of queries.entries()) {
       if (backend.onlyPrimaryVariant === true && index > 0) continue;
       const startedAt = Date.now();
       tasks.push(
-        backend.run(variant, 10, timeoutMs, options.signal)
+        backend.run(variant, 10, timeoutMs, linkedSignal)
           .then((hits) => ({ backend, hits, ms: Date.now() - startedAt }))
           .catch((error: unknown) => ({
             backend,
             hits: [] as Citation[],
             ms: Date.now() - startedAt,
             error: error instanceof Error ? error.message : String(error),
+            // 软截止掐掉的请求不是“后端坏了”，不能记进熔断
+            soft: softExpired,
           })),
       );
     }
   }
 
-  const settled = await Promise.all(tasks);
+  const settled = await settleWithSoftCap(tasks, softCapMs, () => {
+    softExpired = true;
+    softCtl.abort();
+    log(dim(`  [search] 软截止 ${softCapMs}ms：最慢的后端先不等了`));
+  });
 
   const contributions: { backend: string; weight: number; hits: readonly Citation[] }[] = [];
   const reports = new Map<string, { ok: boolean; count: number; ms: number; error?: string }>();
 
   for (const item of settled) {
+    // 被软截止掐断的请求既不进贡献池也不进熔断账本：它只是“慢”，不是“坏”
+    if (item.soft === true && item.hits.length === 0) continue;
     contributions.push({ backend: item.backend.name, weight: item.backend.weight, hits: item.hits });
     const previous = reports.get(item.backend.name);
     reports.set(item.backend.name, {

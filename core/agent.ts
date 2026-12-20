@@ -29,7 +29,7 @@ const DEFAULT_MAX_STEPS = 5;
 const DEFAULT_BUDGET_MS = 45_000;
 const MAX_TOOL_RESULT_CHARS = 6_000;
 /** 收口预留：最后一次模型调用必须落在预算内，否则会被看门狗掐断、答案变成致歉文本。 */
-const FINALIZE_RESERVE_MS = 12_000;
+const FINALIZE_RESERVE_MS = 9_000;
 /** 单题最多检索次数：够覆盖 2~3 轮不同角度的改写，又不至于把 48s 预算烧光。 */
 const MAX_SEARCH_CALLS = 6;
 /** 单题工具调用总上限（含抓取），超了就强制作答，防止在反爬站点上反复尝试。 */
@@ -64,7 +64,8 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在�
 - 中文结果不理想时，换英文名、学科术语、机构全称再试；不要重复提交同一个检索词。
 - 打开具体的正文页（新闻、公告、词条、财报 PDF）；站内搜索页只有链接没有答案。
 - 栏目列表页（/list、/page/2 这类分页）不是垃圾页：题目要数条数、清点某时间段的全部通知时，列表页本身就是证据，打开它按日期逐条核对，必要时继续跟进详情页或下一页。
-- 打开失败（403、需要登录、JS 空壳）时换第三方汇总来源（新闻、公众号文章、论坛整理帖、百科），不要在同一个站点上反复尝试。
+- 打开失败（403、需要登录、JS 空壳）时换第三方汇总来源（新闻、公众号文章、论坛整理帖、百科），不要在同一个站点上反复尝试。这类站点的首页/栏目页/正文页往往还能抓，真正被封的是它的站内检索页（/search?q=）——不要对着检索页重试。
+- 一次检索只要最快的那几个后端回来了就会返回（慢的后端会被截掉），所以“某个后端没数据”不代表全网没有，往下看融合结果即可，别为了它重复检索。
 - 检索和时间都有上限：目标是拿到能支撑答案的证据，不是把所有链接都看完。
 - 工具调用必须走工具调用通道；不要用文字“模拟”工具调用。正文里出现工具调用标记（如 invoke name=）平台解析不到，这一轮等于空转。
 - 检索工具会自动切换搜索引擎后端。如果返回“后端全部失败/被风控”，不要重复同一个检索词：改用 site:域名 限定、机构官网的通知公告栏目或站内检索页、第三方汇总文章；也可以换英文关键词再来一次。
@@ -76,6 +77,7 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在�
 - 检索摘要只能用来定位页面，不能当证据。涉及数量、日期、比例、人名、论文作者、机构名时，必须打开正文页核对原文。
 - 题目问的是某个实体的属性、而材料里先出现的是这个实体本身时：先确认这个实体是谁，再用确认后的名字检索该属性。
 - 数量题：先确认统计口径（栏目、时间范围、是否含子栏目、是否去重），再逐条数；不要用“多/约/若干”估计。
+- 数某个历史时间段（去年、上半年、上个月）的条数时，列表页默认只显示最近十几条，不要因为“这一页没看到”就写 0：先看页面声明的总数与分页，再翻到对应时间段的页。只有确认查过那个时间段仍然一条都没有，才写 0。
 - 列表页常带“页面声明：共 N 条 / 共 M 页”。数条数时以页面声明总数为准，并和本页条数、分页交叉核对；声明总数大于本页条数时必须继续翻页，别只数第一页。
 - 日期题：区分“发布/更新/公示”与“实际举行/生效/开始”；抓取结果会分别给出发布时间与活动/报告时间，题目问哪个就用哪个。
 - 多对象题（分别/各自/两篇/两场）：每个对象都要有独立出处，缺一个就继续找，不要用另一个顶替。
@@ -187,6 +189,8 @@ export class MinimalAgent {
   private question = "";
   /** 这一轮是不是平台下发的“只输出最终答案”。 */
   private finalOnly = false;
+  /** 本次运行所有工具返回的原始文本（与 run 里的 evidence 是同一个数组，供出口兜底使用）。 */
+  private evidenceRef: string[] = [];
 
   constructor(
     private readonly llm: LlmClient,
@@ -216,12 +220,25 @@ export class MinimalAgent {
     return toTerseAnswer(text) || text.trim();
   }
 
+  /**
+   * 出口兜底（看门狗 / 进程异常时用）：先从材料里抽一个可核对的字面值，
+   * 再退回到模型此前说过的短答。都不行返回空串。
+   * 只做“材料里出现过什么就抄什么”，不猜。
+   */
+  literalAnswer(): string {
+    if (this.evidenceRef.length > 0) {
+      const fromEvidence = extractEvidenceAnswer(this.question, this.evidenceRef);
+      if (fromEvidence.length > 0 && !isNonAnswer(fromEvidence)) return fromEvidence;
+    }
+    return this.salvage();
+  }
+
   async run(query: string, options: AgentOptions = {}): Promise<AgentRunResult> {
     const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
     /** 平台下发“时间到了，只输出最终答案”时，退回一次工具轮 + 一次落笔，别再开新检索。 */
     const finalOnly = FINAL_ONLY_PROMPT.test(query);
     this.finalOnly = finalOnly;
-    const maxSteps = options.maxSteps ?? (finalOnly ? 2 : DEFAULT_MAX_STEPS);
+    const maxSteps = options.maxSteps ?? (finalOnly ? 1 : DEFAULT_MAX_STEPS);
     const deadline = Date.now() + budgetMs;
     const startedAt = Date.now();
 
@@ -239,6 +256,8 @@ export class MinimalAgent {
     const citations: Citation[] = [];
     /** 所有工具返回的原始文本，收口时用来核对数值出处。 */
     const evidence: string[] = [];
+    // 与出口兜底共享同一个数组：看门狗/异常出口能直接从这里抽字面值
+    this.evidenceRef = evidence;
     /** 去掉图片 Markdown 后的纯问句，避免把图片链接当关键词。 */
     const cleanQuery = stripImageMarkup(query);
     this.question = cleanQuery;
@@ -271,8 +290,12 @@ export class MinimalAgent {
     if (typeof userContent !== "string") notes.push("题目含图片附件，已按多模态提交");
 
     // ---- 模型 ⇄ 工具循环 ----
-    /** 第一轮强制模型自己发起工具调用：检索是模型的决定，代码不代跑、不预注入材料。 */
-    let forceToolCall = true;
+    /**
+     * 第一轮强制模型自己发起工具调用：检索是模型的决定，代码不代跑、不预注入材料。
+     * 但平台下发“时间到了，只输出最终答案”时不能再开工具轮——那一轮的工具结果平台收不到，
+     * 等于把唯一的作答机会丢在抓取上。
+     */
+    let forceToolCall = !finalOnly;
     // 每次自检打回最多换两轮：一轮补检索、一轮落笔，避免把预算烧在无谓的来回上；
     // extraTurns 留给“工具调用标记漏进正文”这种必须要重来一次的意外
     let extraTurns = 0;
@@ -291,7 +314,9 @@ export class MinimalAgent {
 
       // 最后一轮不再给工具：模型必须落笔，否则整题会停在“还在检索”上
       const finalTurn = steps >= maxSteps + 2 * selfChecks + extraTurns;
-      const choice = toolChoiceBroken ? "auto" : (forceToolCall ? "required" : (finalTurn ? "none" : "auto"));
+      // 平台已经说了“时间到了”：这一轮的工具结果平台根本收不到，直接让它按材料落笔
+      const noTools = finalOnly || finalTurn;
+      const choice = toolChoiceBroken ? "auto" : (forceToolCall ? "required" : (noTools ? "none" : "auto"));
 
       let reply;
       try {
@@ -490,7 +515,8 @@ export class MinimalAgent {
 
     // ---- 兜底：整轮下来模型一次工具都没调（例如网关不支持 required）时，
     //      再明确要求它先检索一次，保证检索确实由模型发起、网关能记录到。 ----
-    if (toolCalls === 0 && deadline - Date.now() > FINALIZE_RESERVE_MS) {
+    //      平台已经说了“时间到了”就不再补检索：那一轮的工具结果平台收不到，只会把答案挤掉。
+    if (toolCalls === 0 && !finalOnly && deadline - Date.now() > FINALIZE_RESERVE_MS) {
       try {
         const reply = await this.llm.chat(
           [
@@ -733,7 +759,7 @@ export class MinimalAgent {
           return;
         }
         const budgetLeft = deadline - Date.now();
-        if (budgetLeft < 12_000) {
+        if (budgetLeft < 15_000) {
           notes.push("剩余预算不足，停止图片读数（改用正文/原始数据链接）");
           break;
         }
@@ -742,7 +768,8 @@ export class MinimalAgent {
         tried += 1;
         const reading = await readChartImage(this.llm, url, this.question, {
           deadline,
-          timeoutMs: Math.max(10_000, Math.min(18_000, budgetLeft - 6_000)),
+          // 读图不能吃掉收口时间：单张最多 10s，且必须给收口留够 8s
+          timeoutMs: Math.max(6_000, Math.min(10_000, budgetLeft - 8_000)),
         });
         if (!reading.ok) {
           notes.push(`图片读数失败：${reading.error ?? "未知原因"}`);

@@ -70,7 +70,12 @@ function parseArgs(argv: string[]): RunnerArgs {
 
 const args = parseArgs(process.argv.slice(2));
 const startAt = Date.now();
-const budgetMs = clamp(Number(process.env.AGENT_BUDGET_MS ?? 48_000), 10_000, 110_000);
+/**
+ * 单题预算。平台侧在约 35s 处会注入“时间到了，只输出最终答案”，
+ * 那次注入之后的新工具结果平台收不到（trace 里表现为“未收到工具结果”）。
+ * 所以留给 Agent 的预算是 36s：轮内取证到 27s 左右截止，剩下 9s 专门用来收口落笔。
+ */
+const budgetMs = clamp(Number(process.env.AGENT_BUDGET_MS ?? 36_000), 12_000, 110_000);
 const tracePath = path.resolve(process.env.HB_TRACE_PATH ?? "agent_trace.jsonl");
 const trace = new TraceRecorder(tracePath);
 const answerPath = path.resolve("answer.txt");
@@ -79,6 +84,14 @@ let finished = false;
 let currentAnswer = "";
 /** 看门狗触发时用它从已检索到的材料里抢救一个答案 */
 let agent: MinimalAgent | null = null;
+
+/**
+ * 保活定时器（必须 ref，不能 unref）：
+ * Node 在“事件循环已经空了、但顶层 await 还没结算”时会直接以 exit code 13 退出，
+ * 平跑一轮就白丢一题（平台只报“Agent 执行失败 · exit status 13”）。
+ * 挂一个 ref 的 interval，保证进程在 finalize 之前不会被事件循环提前收摊。
+ */
+const keepAlive = setInterval(() => undefined, 5_000);
 
 /**
  * 诊断状态：任何出口（正常、异常、看门狗）都落一份，
@@ -99,15 +112,24 @@ const diagnostics = {
 function finalize(answer: string): void {
   if (finished) return;
   finished = true;
+  // 保活定时器必须在这里停掉，否则进程不会退出
+  clearInterval(keepAlive);
 
   // 交卷前最后一道清洗：工具调用标记、计划句、空串都不许当答案交上去
   const cleaned = stripToolCallMarkup(answer).trim();
   let text = cleaned.length > 0 ? cleaned : answer.trim();
   if (text.length === 0 || isNonAnswer(text)) {
+    // 先退回模型此前说过的短答，再从材料里抽一个可核对的字面值，最后才认输
     const rescued = agent?.salvage() ?? "";
     if (rescued.length > 0 && !isNonAnswer(rescued)) {
       diagnostics.notes.push("出口答案不是有效答案，已改用模型此前说出的短答");
       text = rescued;
+    } else {
+      const literal = agent?.literalAnswer() ?? "";
+      if (literal.length > 0 && !isNonAnswer(literal)) {
+        diagnostics.notes.push("出口答案不是有效答案，已改用材料里出现过的字面值");
+        text = literal;
+      }
     }
   }
   if (text.length === 0) text = "无法确定";
@@ -143,16 +165,36 @@ function finalize(answer: string): void {
   process.exit(0);
 }
 
-const watchdog = setTimeout(() => {
+setTimeout(() => {
   log("[runner] 触发硬超时看门狗");
   diagnostics.phase = "watchdog";
   diagnostics.notes.push("触发硬超时看门狗，按已有材料收口");
-  diagnostics.elapsedMs = budgetMs + 6_000;
+  diagnostics.elapsedMs = budgetMs + 4_000;
   // 看门狗只负责“别被平台杀掉”，答案尽量用已经拿到的最可信候选，而不是致歉文本
-  const rescued = currentAnswer.trim().length > 0 ? currentAnswer : (agent?.salvage() ?? "");
+  const rescued = currentAnswer.trim().length > 0 ? currentAnswer : (agent?.literalAnswer() ?? "");
   finalize(rescued.length > 0 ? rescued : "无法确定");
-}, budgetMs + 6_000);
-watchdog.unref();
+}, budgetMs + 4_000);
+// 注意：这里不能 unref()，否则事件循环可能在 finalize 之前收摊（exit code 13 就是这么来的）
+
+/**
+ * 最后一道保险：进程级异常/未处理的 Promise 拒绝也不许“静默退出”。
+ * 任何一条路都先落一个答案，再退出——平台拿不到 <hb_result> 就整题作废。
+ */
+process.on("unhandledRejection", (reason) => {
+  const message = redact(reason instanceof Error ? reason.message : String(reason));
+  log(`[runner] 未处理的 Promise 拒绝：${message}`);
+  diagnostics.phase = "error";
+  diagnostics.notes.push(`未处理的 Promise 拒绝：${message}`);
+  finalize(currentAnswer.trim().length > 0 ? currentAnswer : (agent?.literalAnswer() ?? ""));
+});
+
+process.on("uncaughtException", (error) => {
+  const message = redact(error instanceof Error ? error.message : String(error));
+  log(`[runner] 未捕获异常：${message}`);
+  diagnostics.phase = "error";
+  diagnostics.notes.push(`未捕获异常：${message}`);
+  finalize(currentAnswer.trim().length > 0 ? currentAnswer : (agent?.literalAnswer() ?? ""));
+});
 
 async function main(): Promise<void> {
   if (args.prompt.trim().length === 0) {
@@ -196,8 +238,9 @@ async function main(): Promise<void> {
     diagnostics.elapsedMs = Date.now() - startAt;
     diagnostics.notes.push(`运行异常：${message}`);
 
-    // 兜底：至少给一个直答，避免整题空答案。
-    let answer = `运行失败：${message}`;
+    // 兜底：至少给一个直答，避免整题空答案；材料里已有的字面值优先于错误文案
+    let answer = agent?.literalAnswer() ?? "";
+    if (answer.length === 0) answer = `运行失败：${message}`;
     try {
       const reply = await llm.chat(
         [
@@ -206,7 +249,9 @@ async function main(): Promise<void> {
         ],
         { timeoutMs: 15_000 },
       );
-      if (reply.content.length > 0) answer = reply.content;
+      // 只有“材料里什么都没抽到”时才用这次直答顶上去，否则别覆盖已有字面值
+      const replied = stripToolCallMarkup(reply.content).trim();
+      if (replied.length > 0 && !isNonAnswer(replied) && answer.startsWith("运行失败")) answer = replied;
     } catch {
       // 忽略：保留错误信息即可
     }
