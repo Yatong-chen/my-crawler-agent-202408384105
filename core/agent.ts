@@ -35,11 +35,18 @@ const MAX_SEARCH_CALLS = 10;
 /** 单题工具调用总上限（含抓取），超了就强制作答，防止在反爬站点上反复尝试。 */
 const MAX_TOOL_CALLS = 30;
 /** 作答前自检最多打回几次：一次是核对，两次是补证据，再多就只是在烧预算。 */
-const MAX_SELF_CHECK = 3;
+const MAX_SELF_CHECK = 2;
 /** 打回一次至少要留出这么多预算，否则不如直接收口。 */
-const SELF_CHECK_MIN_REMAIN_MS = 40_000;
+const SELF_CHECK_MIN_REMAIN_MS = 32_000;
 /** 正文里捡回工具调用最多执行几轮：够把被打断的检索接上，又不会变成死循环。 */
-const MAX_DSML_ROUNDS = 5;
+const MAX_DSML_ROUNDS = 2;
+/**
+ * 检索被“拦截”（重复/近义/只搜不抓/连续无新页面）连续这么多次，就直接关掉工具通道：
+ * 实测模型被拦之后会不停换措辞重试，一次 2~6s，白白烧掉三十秒还什么都没读到。
+ */
+const GATE_STREAK_LIMIT = 3;
+/** 检索尝试总上限（含被拦截的），防止“拦了还搜”把预算拖干。 */
+const MAX_SEARCH_ATTEMPTS = 12;
 /** 模型返回空消息（网关偶发）时的重试上限：直接收口等于交白卷。 */
 const MAX_EMPTY_REPLIES = 2;
 /** 追加轮次总上限：DSML 抢救、空回复重试共用，防止把预算耗在无限续命上。 */
@@ -190,6 +197,12 @@ export class MinimalAgent {
   private fetchAttempts = 0;
   /** 已经压缩过几次上下文（写进诊断，便于复盘“空回复”是不是因为上下文太长）。 */
   private compactedAt = 0;
+  /** 检索被拦截的连续次数：到上限就关掉工具通道，逼模型基于已读材料落笔。 */
+  private gateStreak = 0;
+  /** 检索尝试总数（含被拦截的）。 */
+  private searchAttempts = 0;
+  /** 工具通道是否已被强行关闭（进入“只能作答”阶段）。 */
+  private toolsDisabled = false;
   /** 本次运行已抓过的 URL，避免对着登录墙反复重试。 */
   private readonly fetchedUrls = new Set<string>();
   /** 已经送去视觉读数的图片，避免同一张图反复读。 */
@@ -266,6 +279,9 @@ export class MinimalAgent {
     this.searchCount = 0;
     this.fetchAttempts = 0;
     this.compactedAt = 0;
+    this.gateStreak = 0;
+    this.searchAttempts = 0;
+    this.toolsDisabled = false;
     this.fetchedUrls.clear();
     this.visionUrls.clear();
     this.searchBlockStreak = 0;
@@ -333,7 +349,7 @@ export class MinimalAgent {
       // 最后一轮不再给工具：模型必须落笔，否则整题会停在“还在检索”上
       const finalTurn = steps >= maxSteps + 2 * selfChecks + extraTurns;
       // 平台已经说了“时间到了”：这一轮的工具结果平台根本收不到，直接让它按材料落笔
-      const noTools = finalOnly || finalTurn;
+      const noTools = finalOnly || finalTurn || this.toolsDisabled;
       const choice = toolChoiceBroken ? "auto" : (forceToolCall ? "required" : (noTools ? "none" : "auto"));
 
       // 长对话轮轮累积工具结果，调用前先收一次，避免上下文顶爆导致空回复
@@ -927,6 +943,32 @@ export class MinimalAgent {
 
     // 检索节流：同一检索式不重复跑，总次数也有上限，避免把时间预算烧在无效搜索上
     if (call.name === "web_search") {
+      this.searchAttempts += 1;
+      /**
+       * 拦截这次检索：记一笔“被拦”并把理由回给模型。
+       * 连续被拦到上限就直接关掉工具通道——模型被拦之后会不停换措辞重试，一次 2~6s，
+       * 几十秒过去一个页面都没读到（实测 ws-E696E1 就是这样烧掉 70s 的）。
+       */
+      const gate = (text: string, note: string) => {
+        this.gateStreak += 1;
+        notes.push(note);
+        const closed = this.gateStreak >= GATE_STREAK_LIMIT;
+        if (closed) this.toolsDisabled = true;
+        const body = closed
+          ? `${text}\n\n检索通道已关闭：连续被拦下 ${this.gateStreak} 次，继续换检索词也换不来新页面。现在不要再调用任何工具，立刻只输出最终答案（一个数值/日期/名称/短语，最多 30 字）。`
+          : text;
+        this.trace?.tool(call.name, args, body);
+        return { id: call.id, name: call.name, text: body, citations: [] };
+      };
+
+      if (this.searchAttempts > MAX_SEARCH_ATTEMPTS) {
+        this.toolsDisabled = true;
+        const text = `检索尝试已达 ${MAX_SEARCH_ATTEMPTS} 次上限（含被拦下的尝试）。现在不要调用任何工具，立刻只输出最终答案。`;
+        this.trace?.tool(call.name, args, text);
+        notes.push("检索尝试次数超限，强制落笔");
+        return { id: call.id, name: call.name, text, citations: [] };
+      }
+
       const query = String(args.query ?? "").trim();
       const key = query.replace(/[\s"'“”‘’「」『』《》()（），。、？！,.:：；;]/g, "").toLowerCase();
       if (key.length === 0) {
@@ -935,76 +977,77 @@ export class MinimalAgent {
         return { id: call.id, name: call.name, text, citations: [] };
       }
       if (this.searchSeen.has(key)) {
-        const text = "这条检索式刚才已经执行过，重复检索不会带来新信息。请换一个角度（换关键词/换来源站点/中英文切换），或者直接打开搜索结果里的链接抓正文，也可以直接基于已有材料作答。";
-        notes.push("重复检索被拦截");
-        this.trace?.tool(call.name, args, text);
-        return { id: call.id, name: call.name, text, citations: [] };
+        return gate(
+          "这条检索式刚才已经执行过，重复检索不会带来新信息。请换一个角度（换关键词/换来源站点/中英文切换），或者直接打开搜索结果里的链接抓正文，也可以直接基于已有材料作答。",
+          "重复检索被拦截",
+        );
       }
       // 近义改写（换引号、换语序、加同义限定词）实质上是同一次检索：
       // 前几轮就拦住，把省下的额度换成“直接抓这些链接”
       const grams = bigramsOf(query);
       const near = this.searchGrams.find((seen) => similarity(seen, grams) >= 0.7);
       if (near !== undefined && this.searchCount >= 1 && this.candidateUrls.length > 0) {
-        const text = [
-          "这条检索式和前面那条问的是同一件事（只是换了措辞/引号），再搜一遍也不会多出新页面。",
-          "现在请改为直接抓取——这些是已经检索到、但还没打开的链接：",
-          this.candidateList(4),
-          "用 web_fetch 逐个打开（正文页优先，列表页只看条目），找到原文后再作答。",
-        ].join("\n");
-        notes.push("近似重复检索被拦截，已改为给出候选链接");
-        this.trace?.tool(call.name, args, text);
-        return { id: call.id, name: call.name, text, citations: [] };
+        return gate(
+          [
+            "这条检索式和前面那条问的是同一件事（只是换了措辞/引号），再搜一遍也不会多出新页面。",
+            "现在请改为直接抓取——这些是已经检索到、但还没打开的链接：",
+            this.candidateList(4),
+            "用 web_fetch 逐个打开（正文页优先，列表页只看条目），找到原文后再作答。",
+          ].join("\n"),
+          "近似重复检索被拦截，已改为给出候选链接",
+        );
       }
       // 只搜不抓是最常见的时间黑洞：换了两三个检索词，正文页一次都没打开，
       // 摘要里看着像答案，其实既不全也不准。这时先拦住检索，把候选链接摆到面前。
       if (this.fetchAttempts === 0 && this.searchCount >= 2 && this.candidateUrls.length > 0) {
-        const text = [
-          `你已经换了 ${this.searchCount} 个检索词，但还没有打开过任何一个正文页。答案在页面正文里，不在检索摘要里。`,
-          "先用 web_fetch 打开下面任一条（打不开也算试过，工具会告诉你失败原因），打开后再决定要不要继续检索：",
-          this.candidateList(4),
-        ].join("\n");
-        notes.push("只搜不抓被拦截，已给出候选链接");
-        this.trace?.tool(call.name, args, text);
-        return { id: call.id, name: call.name, text, citations: [] };
+        return gate(
+          [
+            `你已经换了 ${this.searchCount} 个检索词，但还没有打开过任何一个正文页。答案在页面正文里，不在检索摘要里。`,
+            "先用 web_fetch 打开下面任一条（打不开也算试过，工具会告诉你失败原因），打开后再决定要不要继续检索：",
+            this.candidateList(4),
+          ].join("\n"),
+          "只搜不抓被拦截，已给出候选链接",
+        );
       }
       if (this.searchCount >= MAX_SEARCH_CALLS) {
-        const text = [
-          `检索次数已用完（上限 ${MAX_SEARCH_CALLS} 次），不要再检索。`,
-          this.candidateUrls.length > 0
-            ? ["还没打开过的候选链接：", this.candidateList(4), "请用 web_fetch 打开其中一条，依据原文作答。"].join("\n")
-            : "请直接用已抓到的材料作答，不要再检索。",
-        ].join("\n");
-        notes.push("检索次数超限");
-        this.trace?.tool(call.name, args, text);
-        return { id: call.id, name: call.name, text, citations: [] };
+        return gate(
+          [
+            `检索次数已用完（上限 ${MAX_SEARCH_CALLS} 次），不要再检索。`,
+            this.candidateUrls.length > 0
+              ? ["还没打开过的候选链接：", this.candidateList(4), "请用 web_fetch 打开其中一条，依据原文作答。"].join("\n")
+              : "请直接用已抓到的材料作答，不要再检索。",
+          ].join("\n"),
+          "检索次数超限",
+        );
       }
       // 连续几次检索都是“全后端失败”时，再换词也是撞同一道墙：
       // 直接告诉模型换通道，省下的时间用来抓页面
       if (this.searchBlockStreak >= SEARCH_BLOCK_STREAK) {
-        const text = [
-          "检索通道暂不可用：最近几次检索所有后端都被验证码/风控拦截，再换检索词意义不大。",
-          "请改为直接抓取：①抓你已知的页面（官网栏目页、机构通知页、百科词条、新闻正文）；",
-          "②抓第三方阅读器代理（如 https://r.jina.ai/原链接）；",
-          "③平台内容（知乎/抖音/小红书）找转载或百科；④材料够了就直接作答。",
-          ...(this.candidateUrls.length > 0 ? ["已检索到但没打开过的链接：", this.candidateList(3)].join("\n") : ""),
-        ].join("\n");
-        notes.push("检索通道连败，已提示改为直接抓取");
-        this.trace?.tool(call.name, args, text);
-        return { id: call.id, name: call.name, text, citations: [] };
+        return gate(
+          [
+            "检索通道暂不可用：最近几次检索所有后端都被验证码/风控拦截，再换检索词意义不大。",
+            "请改为直接抓取：①抓你已知的页面（官网栏目页、机构通知页、百科词条、新闻正文）；",
+            "②抓第三方阅读器代理（如 https://r.jina.ai/原链接）；",
+            "③平台内容（知乎/抖音/小红书）找转载或百科；④材料够了就直接作答。",
+            ...(this.candidateUrls.length > 0 ? ["已检索到但没打开过的链接：", this.candidateList(3)].join("\n") : ""),
+          ].join("\n"),
+          "检索通道连败，已提示改为直接抓取",
+        );
       }
       // 换了词、后端也正常，但连续几次拿回来的都是同一批页面：问题不在检索词上，
       // 而在“没打开过任何一个候选链接”，直接把链接摆出来
       if (this.fruitlessSearches >= FRUITLESS_SEARCH_LIMIT && this.candidateUrls.length > 0) {
-        const text = [
-          "最近几次检索没有带来任何新页面（拿回的还是同一批链接），继续换检索词不会有新结果。",
-          "请直接抓取下面这些还没打开过的候选链接：",
-          this.candidateList(4),
-          "用 web_fetch 打开正文页核对原文后再作答。",
-        ].join("\n");
-        notes.push("检索连续无新页面，已改为给出候选链接");
-        this.trace?.tool(call.name, args, text);
-        return { id: call.id, name: call.name, text, citations: [] };
+        return gate(
+          [
+            "最近几次检索没有带来任何新页面（拿回的还是同一批链接），继续换检索词不会有新结果。",
+            "请直接抓取下面这些还没打开过的候选链接：",
+            this.candidateList(4),
+            "用 web_fetch 打开正文页核对原文后再作答。",
+          ].join("\n"),
+          "检索连续无新页面，已改为给出候选链接",
+        );
       }
+      this.gateStreak = 0;
       this.searchSeen.add(key);
       this.searchGrams.push(grams);
       this.searchCount += 1;
