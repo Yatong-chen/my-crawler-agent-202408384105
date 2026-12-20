@@ -440,6 +440,10 @@ export function reviewAnswer(input: {
   const shapeHint = checkAnswerShape(input.question, input.answer);
   if (shapeHint !== null) hints.push(shapeHint);
 
+  // 数量/金额题写成“4万余个”“约1000万美元”这种约数：判分要精确值，必须回页面找声明总数
+  const exactHint = checkExactNumber(input.answer, input.question);
+  if (exactHint !== null) hints.push(exactHint);
+
   // “哪几个”只给了一个值：多半是漏读了图上的其他数据点
   const multiHint = checkMultiValueCompleteness(input.question, input.answer);
   if (multiHint !== null) hints.push(multiHint);
@@ -464,6 +468,24 @@ export function reviewAnswer(input: {
   }
 
   return hints.slice(0, 2);
+}
+
+/**
+ * 数量/金额题写成约数（“4万余个”“约1000万美元”“200多个”）时给一句提示。
+ * 判分要的是精确值，约数几乎必错；页面上通常有“共 N 条 / 收录 N 个”这样的声明总数。
+ * 只提示、不改写：具体数字必须由模型从原文里取。
+ */
+function checkExactNumber(answer: string, question: string): string | null {
+  // 只针对“要数值”的问法；比例题（%）、年份这类不在此列
+  if (!/多少|几个|几条|几篇|几项|几次|几人|多少人次|合计|总计|一共/.test(question)) return null;
+  const text = answer.trim();
+  if (text.includes("%") || text.includes("％")) return null;
+  // 答案里已经有精确到个位/千位的大数，就不必再催（“21477 条（约 2.1 万）”这种是对的）
+  if (/\d{4,}/.test(text) || /\d[\d,]*\.\d/.test(text)) return null;
+  const fuzzy = /(大约|约|左右|上下|余|超过|多于|不到|近|大概)/.exec(text);
+  if (fuzzy === null) return null;
+  if (!/(个|条|篇|项|次|人|名|位|元|美元|港元|人民币|万|亿)/.test(text)) return null;
+  return `这是约数（“${fuzzy[0]}”），判分要的是精确值。请回到原文里找页面声明的总数（“共 N 条 / 收录 N 个 / N 篇”）或公告里的确切金额，把具体数字写出来，不要用“约/余/左右”概括。`;
 }
 
 /**

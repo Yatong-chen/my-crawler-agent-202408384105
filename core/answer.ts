@@ -14,7 +14,7 @@ import { stripToolCallMarkup } from "./dsml.ts";
  * “未提供/未给出/未包含”这类写法同样是交白卷：它们看着像事实陈述，
  * 实际是在说“材料里没有”，判分时和“不知道”完全等价。
  */
-export const GIVE_UP_PATTERN = /未检索到|无法确定|无法判断|没有找到|未找到|不知道|不明确|不详|未知|不确定|暂无|未标注|未提及|未说明|未公开|未提供|未给出|未包含|未列出|没有提供|没有给出|未获证据|未获取|未取得|未获知|没有证据|缺乏证据|证据不足|查不到|未查到|尚未找到|资料不足|材料里没有|材料中没有|材料未提及|材料未提供|图中没有|待确认|无相关/;
+export const GIVE_UP_PATTERN = /未检索到|无法确定|无法判断|没有找到|未找到|不知道|不明确|不详|未知|不确定|暂无|未标注|未提及|未说明|未公开|未提供|未给出|未包含|未列出|没有提供|没有给出|未获证据|未获取|未取得|未获知|没有证据|缺乏证据|证据不足|查不到|未查到|尚未找到|资料不足|材料里没有|材料中没有|材料未提及|材料未提供|图中没有|待确认|无相关|候选值|候选答案|只能推测|无法给出|没有具体|未具体/;
 
 export function isGiveUp(text: string): boolean {
   return GIVE_UP_PATTERN.test(text);
@@ -43,8 +43,13 @@ export function isPlaceholderAnswer(text: string): boolean {
   return false;
 }
 
-/** 判分格式上限：超过这个长度基本都会被判成不匹配。 */
-export const MAX_ANSWER_CHARS = 40;
+/**
+ * 判分格式上限。
+ * 原来定 40，结果把“10^27 对应 ronna，符号 R；10^-30 对应 quecto，符号 q”这种
+ * 两小问答案的后半截直接切掉了——内容全对却因为截断判错。多小问的题目本身就需要 60~80 字，
+ * 所以放到 80，并且优先在条目分隔符处断开，不要再把最后一项切成半句。
+ */
+export const MAX_ANSWER_CHARS = 80;
 
 /**
  * 工具调用标记的残留：`<|DSML|`、`invoke name=`、`parameter name=`、`tool_calls>`。
@@ -134,7 +139,11 @@ export function toTerseAnswer(raw: string): string {
 
   const sentence = firstLine.split(/[。！？!?]/)[0]?.trim() ?? "";
   if (sentence.length > 0 && sentence.length <= MAX_ANSWER_CHARS) return sentence;
-  return firstLine.slice(0, MAX_ANSWER_CHARS).trim();
+  // 还是超长：尽量在条目分隔符处断开，别把最后一项切成“符号”这种半截
+  const head = firstLine.slice(0, MAX_ANSWER_CHARS);
+  const cut = Math.max(head.lastIndexOf("；"), head.lastIndexOf(";"), head.lastIndexOf("，"), head.lastIndexOf(","), head.lastIndexOf("、"));
+  if (cut > MAX_ANSWER_CHARS / 2) return head.slice(0, cut).trim();
+  return head.trim();
 }
 
 /**
