@@ -25,25 +25,33 @@ import { looksIrrelevant, rankImagesByRelevance, readChartImage, visionCallsLeft
 import type { TraceRecorder } from "./trace.ts";
 import type { AgentRunResult, Citation, ToolContext, ToolDefinition, ToolOutcome } from "./types.ts";
 
-const DEFAULT_MAX_STEPS = 5;
-const DEFAULT_BUDGET_MS = 45_000;
-const MAX_TOOL_RESULT_CHARS = 6_000;
+const DEFAULT_MAX_STEPS = 8;
+const DEFAULT_BUDGET_MS = 100_000;
+const MAX_TOOL_RESULT_CHARS = 5_000;
 /** 收口预留：最后一次模型调用必须落在预算内，否则会被看门狗掐断、答案变成致歉文本。 */
-const FINALIZE_RESERVE_MS = 9_000;
-/** 单题最多检索次数：够覆盖 2~3 轮不同角度的改写，又不至于把 48s 预算烧光。 */
-const MAX_SEARCH_CALLS = 6;
+const FINALIZE_RESERVE_MS = 14_000;
+/** 单题最多检索次数：够覆盖 3~4 轮不同角度的改写，又不至于把预算烧光。 */
+const MAX_SEARCH_CALLS = 10;
 /** 单题工具调用总上限（含抓取），超了就强制作答，防止在反爬站点上反复尝试。 */
-const MAX_TOOL_CALLS = 16;
+const MAX_TOOL_CALLS = 30;
 /** 作答前自检最多打回几次：一次是核对，两次是补证据，再多就只是在烧预算。 */
-const MAX_SELF_CHECK = 2;
+const MAX_SELF_CHECK = 3;
 /** 打回一次至少要留出这么多预算，否则不如直接收口。 */
-const SELF_CHECK_MIN_REMAIN_MS = 18_000;
+const SELF_CHECK_MIN_REMAIN_MS = 40_000;
 /** 正文里捡回工具调用最多执行几轮：够把被打断的检索接上，又不会变成死循环。 */
-const MAX_DSML_ROUNDS = 3;
+const MAX_DSML_ROUNDS = 5;
 /** 模型返回空消息（网关偶发）时的重试上限：直接收口等于交白卷。 */
 const MAX_EMPTY_REPLIES = 2;
 /** 追加轮次总上限：DSML 抢救、空回复重试共用，防止把预算耗在无限续命上。 */
-const MAX_EXTRA_TURNS = 4;
+const MAX_EXTRA_TURNS = 6;
+/**
+ * 会话里工具结果累计字符的软上限。中文一字符约等于一 token，
+ * 6 次检索结果就有 3 万字符，很容易把上下文顶爆（网关会直接返回空消息），
+ * 超了就把最早的工具结果压成摘要——证据本身另存一份，不影响出口兜底。
+ */
+const CONTEXT_TOOL_CHARS = 24_000;
+/** 压缩后每条工具结果保留的字数。 */
+const COMPACTED_TOOL_CHARS = 700;
 /** 连续几次检索没有带来任何新页面后，就停止换检索词，改为直接抓已找到的链接。 */
 const FRUITLESS_SEARCH_LIMIT = 2;
 
@@ -71,6 +79,8 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在�
 - 检索工具会自动切换搜索引擎后端。如果返回“后端全部失败/被风控”，不要重复同一个检索词：改用 site:域名 限定、机构官网的通知公告栏目或站内检索页、第三方汇总文章；也可以换英文关键词再来一次。
 - 论文作者、期刊、DOI、发表年份这类问题，除了网页检索，还可以直接抓 Crossref（https://api.crossref.org/works?query.bibliographic=关键词&rows=5）或 OpenAlex 的 JSON，核对作者顺序和全名。OpenAlex 支持按题名限定，命中率比全文检索高：https://api.openalex.org/works?filter=title.search:关键词&per-page=10&select=id,title,authorships,publication_year,doi 。
 - 检索额度用完、或者连续几次检索拿回的还是同一批链接时，工具会直接列出“还没打开过的候选链接”。这时不要再换检索词，改用 web_fetch 打开这些链接（正文页优先）看原文。
+- 先抓后搜：检索出候选链接后，最多再换一到两次措辞，就该打开最像正文的那一条。连搜三四次却一页正文都没打开，等于没读过材料，工具会直接拦下你的检索。
+- 问“播放量最高/排名第一/获赞最多/最早”这类题的，必须找到能逐条看到数值的榜单页或列表页，按条目数值比出来；只有摘要、没有条目数值时不许猜。
 
 取证标准：
 - 事实一律以抓到的网页原文为准：数字、日期、人名、机构、编号都不要凭记忆补写或自行推算。
@@ -176,6 +186,10 @@ export class MinimalAgent {
   /** 连续几次检索没有带来任何新页面：到阈值后不再换检索词，改抓候选链接。 */
   private fruitlessSearches = 0;
   private searchCount = 0;
+  /** 本题的正文抓取尝试次数（失败也算试过）：用来判断模型是不是只在检索、从不看原文。 */
+  private fetchAttempts = 0;
+  /** 已经压缩过几次上下文（写进诊断，便于复盘“空回复”是不是因为上下文太长）。 */
+  private compactedAt = 0;
   /** 本次运行已抓过的 URL，避免对着登录墙反复重试。 */
   private readonly fetchedUrls = new Set<string>();
   /** 已经送去视觉读数的图片，避免同一张图反复读。 */
@@ -248,6 +262,8 @@ export class MinimalAgent {
     this.candidateUrls.length = 0;
     this.fruitlessSearches = 0;
     this.searchCount = 0;
+    this.fetchAttempts = 0;
+    this.compactedAt = 0;
     this.fetchedUrls.clear();
     this.visionUrls.clear();
     this.searchBlockStreak = 0;
@@ -317,6 +333,9 @@ export class MinimalAgent {
       // 平台已经说了“时间到了”：这一轮的工具结果平台根本收不到，直接让它按材料落笔
       const noTools = finalOnly || finalTurn;
       const choice = toolChoiceBroken ? "auto" : (forceToolCall ? "required" : (noTools ? "none" : "auto"));
+
+      // 长对话轮轮累积工具结果，调用前先收一次，避免上下文顶爆导致空回复
+      this.compactConversation(conversation);
 
       let reply;
       try {
@@ -563,6 +582,9 @@ export class MinimalAgent {
       }
     }
 
+    notes.push(
+      `取证画像：检索 ${this.searchCount} 次 / 抓正文 ${this.fetchAttempts} 次 / 上下文压缩 ${this.compactedAt} 次 / 工具 ${this.toolCount} 次`,
+    );
     const settled = await this.finalize({
       conversation,
       answer,
@@ -817,6 +839,37 @@ export class MinimalAgent {
     }));
   }
 
+  /**
+   * 上下文太长会把模型请求顶爆（网关会直接返回空消息，Trace 里显示“本次模型调用未返回可记录的消息”）：
+   * 工具结果累计超过软上限时，把最早那几条压成摘要，保留开头几行（标题/URL/日期通常都在开头）。
+   * 证据数组里存的是全文，收口兜底和数值核对不受影响。
+   */
+  private compactConversation(conversation: Record<string, unknown>[]): void {
+    const indexes: number[] = [];
+    let total = 0;
+    conversation.forEach((message, index) => {
+      if (message.role !== "tool") return;
+      const content = message.content;
+      if (typeof content !== "string") return;
+      indexes.push(index);
+      total += content.length;
+    });
+    // 只压最早的那几条，最近两条保持原样：最新证据大概率就是答案所在
+    if (total <= CONTEXT_TOOL_CHARS || indexes.length <= 2) return;
+    for (const index of indexes.slice(0, -2)) {
+      const message = conversation[index];
+      const content = message.content;
+      if (typeof content !== "string" || content.length <= COMPACTED_TOOL_CHARS) continue;
+      conversation[index] = {
+        ...message,
+        content: `${content.slice(0, COMPACTED_TOOL_CHARS)}\n…（较早的工具结果已压缩，完整内容不再重复；如需原句请重新抓取该页）`,
+      };
+      total -= content.length - COMPACTED_TOOL_CHARS;
+      if (total <= CONTEXT_TOOL_CHARS) break;
+    }
+    this.compactedAt += 1;
+  }
+
   private async execute(
     call: LlmToolCall,
     deadline: number,
@@ -861,6 +914,7 @@ export class MinimalAgent {
     }
 
     this.toolCount += 1;
+    if (call.name === "web_fetch") this.fetchAttempts += 1;
 
     // 抓正文时把题目关键词带过去：长页面里只有少数段落和题目相关，
     // 让工具优先把那些段落摘出来，比整篇截断前 N 字更容易命中答案
@@ -896,6 +950,18 @@ export class MinimalAgent {
           "用 web_fetch 逐个打开（正文页优先，列表页只看条目），找到原文后再作答。",
         ].join("\n");
         notes.push("近似重复检索被拦截，已改为给出候选链接");
+        this.trace?.tool(call.name, args, text);
+        return { id: call.id, name: call.name, text, citations: [] };
+      }
+      // 只搜不抓是最常见的时间黑洞：换了两三个检索词，正文页一次都没打开，
+      // 摘要里看着像答案，其实既不全也不准。这时先拦住检索，把候选链接摆到面前。
+      if (this.fetchAttempts === 0 && this.searchCount >= 2 && this.candidateUrls.length > 0) {
+        const text = [
+          `你已经换了 ${this.searchCount} 个检索词，但还没有打开过任何一个正文页。答案在页面正文里，不在检索摘要里。`,
+          "先用 web_fetch 打开下面任一条（打不开也算试过，工具会告诉你失败原因），打开后再决定要不要继续检索：",
+          this.candidateList(4),
+        ].join("\n");
+        notes.push("只搜不抓被拦截，已给出候选链接");
         this.trace?.tool(call.name, args, text);
         return { id: call.id, name: call.name, text, citations: [] };
       }

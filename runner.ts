@@ -71,11 +71,12 @@ function parseArgs(argv: string[]): RunnerArgs {
 const args = parseArgs(process.argv.slice(2));
 const startAt = Date.now();
 /**
- * 单题预算。平台侧在约 35s 处会注入“时间到了，只输出最终答案”，
- * 那次注入之后的新工具结果平台收不到（trace 里表现为“未收到工具结果”）。
- * 所以留给 Agent 的预算是 36s：轮内取证到 27s 左右截止，剩下 9s 专门用来收口落笔。
+ * 单题预算。平台单题硬上限是 180s（启动预检页写明），Trace 里那句“时间到了，现在只输出最终答案”
+ * 其实是我们自己的收口提示词，不是平台注入的死线——之前按 35s 推算的 36s 预算是误判，
+ * 白白把每题砍在半途。现在给 100s：轮内取证到 86s，剩下 14s 收口落笔，
+ * 进程整体约 105~110s，仍稳稳落在 180s 以内。
  */
-const budgetMs = clamp(Number(process.env.AGENT_BUDGET_MS ?? 36_000), 12_000, 110_000);
+const budgetMs = clamp(Number(process.env.AGENT_BUDGET_MS ?? 100_000), 12_000, 150_000);
 const tracePath = path.resolve(process.env.HB_TRACE_PATH ?? "agent_trace.jsonl");
 const trace = new TraceRecorder(tracePath);
 const answerPath = path.resolve("answer.txt");
