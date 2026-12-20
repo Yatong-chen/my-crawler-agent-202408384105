@@ -11,6 +11,10 @@ dist/
 answer.txt
 agent_trace.jsonl
 *.jsonl
+# 离线评测的数据集要入库（它是测试资产，不是运行产物）
+!eval/*.jsonl
+# 离线评测的报告不入库
+eval/report-*.json
 /tmp/
 .trace/
 

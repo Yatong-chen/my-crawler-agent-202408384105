@@ -1,0 +1,10 @@
+{"id": "q01", "question": "国际单位制（SI）中，10^27 对应哪个前缀名和符号？", "answer": "ronna；R", "note": "多小问：前缀名和符号都要写到"}
+{"id": "q02", "question": "国际单位制（SI）中，10^-30 对应哪个前缀名和符号？", "answer": "quecto；q", "note": "多小问：前缀名和符号都要写到"}
+{"id": "q03", "question": "2022 年第 27 届国际计量大会新增的 4 个 SI 前缀分别是什么？", "answer": "ronna；quetta；ronto；quecto", "note": "四值题：少一个就算错"}
+{"id": "q04", "question": "珠穆朗玛峰 2020 年中尼联合测量的雪面高程是多少米？", "answer": "8848.86", "note": "精确数值，允许 0.5% 误差"}
+{"id": "q05", "question": "光在真空中的传播速度是多少米每秒？", "answer": "299792458", "note": "精确数值"}
+{"id": "q06", "question": "《中华人民共和国宪法》现行版本最近一次修正是哪一年？", "answer": "2018", "note": "年份题"}
+{"id": "q07", "question": "IPv4 地址长度是多少位？", "answer": "32", "note": "短数值"}
+{"id": "q08", "question": "联合国安全理事会常任理事国共有几个？", "answer": "5", "note": "短数值"}
+{"id": "q09", "question": "《Nature》杂志创刊于哪一年？", "answer": "1869", "note": "年份题"}
+{"id": "q10", "question": "世界卫生组织（WHO）的总部设在哪个城市？", "answer": "日内瓦", "note": "名称题（中文译名）"}

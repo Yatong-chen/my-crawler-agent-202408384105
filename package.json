@@ -11,7 +11,8 @@
     "start": "tsx index.ts",
     "dev": "tsx index.ts",
     "selftest": "tsx selftest.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "eval:offline": "node scripts/eval-offline.mjs --dataset eval/dataset.jsonl"
   },
   "engines": {
     "node": ">=20"
