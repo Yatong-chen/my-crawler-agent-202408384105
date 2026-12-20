@@ -44,6 +44,8 @@ function parseArgs(argv) {
     else if (key === "--repeat") out.repeat = Number(next());
     else if (key === "--out") out.out = next();
     else if (key === "--only") out.only = next();
+    else if (key === "--ask") out.ask = next();
+    else if (key === "--gold") out.gold = next();
     else if (key === "--help" || key === "-h") out.help = true;
     else throw new Error(`不认识的参数：${key}`);
   }
@@ -218,35 +220,49 @@ function runOne(question, budgetMs) {
 // ---------- 主流程 ----------
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
-  console.log("用法: node scripts/eval-offline.mjs --dataset eval/dataset.jsonl [--limit N] [--budget 65000] [--repeat 1] [--only q01]");
+  console.log(
+    [
+      "用法:",
+      '  node scripts/eval-offline.mjs --dataset eval/dataset.jsonl [--limit N] [--repeat 2] [--only q01]',
+      '  node scripts/eval-offline.mjs --ask "问题" --gold "标准答案"   # 临时单题，跑完直接判',
+      "参数: --dataset --limit --budget(默认65000) --repeat --out --only --ask --gold",
+    ].join("\n"),
+  );
   process.exit(0);
 }
 
-const datasetPath = path.resolve(ROOT, args.dataset);
-if (!fs.existsSync(datasetPath)) {
-  console.error(`数据集不存在：${datasetPath}`);
-  process.exit(1);
+let items;
+let datasetLabel;
+if (args.ask) {
+  datasetLabel = "单题(--ask)";
+  items = [{ index: 1, id: "ask", question: args.ask, answer: args.gold ?? "", note: "" }];
+} else {
+  const datasetPath = path.resolve(ROOT, args.dataset);
+  if (!fs.existsSync(datasetPath)) {
+    console.error(`数据集不存在：${datasetPath}`);
+    process.exit(1);
+  }
+  datasetLabel = path.basename(datasetPath);
+  items = fs
+    .readFileSync(datasetPath, "utf8")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line, index) => {
+      try {
+        return { index: index + 1, ...JSON.parse(line) };
+      } catch (error) {
+        throw new Error(`数据集第 ${index + 1} 行不是合法 JSON：${error.message}`);
+      }
+    })
+    .filter((item) => typeof item.question === "string" && item.question.trim().length > 0);
 }
-
-const items = fs
-  .readFileSync(datasetPath, "utf8")
-  .split(/\r?\n/)
-  .map((line) => line.trim())
-  .filter((line) => line.length > 0)
-  .map((line, index) => {
-    try {
-      return { index: index + 1, ...JSON.parse(line) };
-    } catch (error) {
-      throw new Error(`数据集第 ${index + 1} 行不是合法 JSON：${error.message}`);
-    }
-  })
-  .filter((item) => typeof item.question === "string" && item.question.trim().length > 0);
 
 const selected = args.only
   ? items.filter((item) => String(item.id ?? "") === args.only)
   : (args.limit > 0 ? items.slice(0, args.limit) : items);
 
-console.log(`数据集: ${path.basename(datasetPath)}  题数: ${selected.length}  单题预算: ${args.budget}ms  重复: ${args.repeat}`);
+console.log(`数据集: ${datasetLabel}  题数: ${selected.length}  单题预算: ${args.budget}ms  重复: ${args.repeat}`);
 console.log("─".repeat(72));
 
 const records = [];
@@ -256,11 +272,31 @@ let matchedCount = 0;
 for (const item of selected) {
   for (let round = 1; round <= args.repeat; round += 1) {
     const id = String(item.id ?? `#${item.index}`);
+    const goldText = String(item.answer ?? "").trim();
     process.stdout.write(`[${id}${args.repeat > 1 ? ` r${round}` : ""}] `);
     const run = await runOne(item.question, args.budget);
+    if (goldText.length === 0) {
+      // 没给标准答案就只回显，不判分（--ask 不带 --gold 时走这里）
+      records.push({
+        id,
+        round,
+        question: item.question,
+        gold: "",
+        answer: run.answer,
+        matched: null,
+        reason: "未提供标准答案，仅回显",
+        elapsedMs: run.elapsedMs,
+        exitCode: run.exitCode,
+        trace: run.trace,
+        note: item.note ?? "",
+      });
+      console.log(`· ${(run.elapsedMs / 1000).toFixed(1)}s  未判分（只回显）`);
+      console.log(`      回答: ${run.answer}`);
+      continue;
+    }
     const verdict = run.parseError
       ? { matched: false, reason: run.parseError }
-      : judge(String(item.answer ?? ""), run.answer);
+      : judge(goldText, run.answer);
     total += 1;
     if (verdict.matched) matchedCount += 1;
     records.push({
@@ -285,14 +321,14 @@ for (const item of selected) {
 
 const accuracy = total === 0 ? 0 : (matchedCount / total) * 100;
 console.log("─".repeat(72));
-console.log(`正确 ${matchedCount}/${total}  ·  ${accuracy.toFixed(2)}%`);
+console.log(total === 0 ? "本次没有可判分的题目（没给标准答案）" : `正确 ${matchedCount}/${total}  ·  ${accuracy.toFixed(2)}%`);
 
 const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
 const reportPath = path.resolve(ROOT, args.out || `eval/report-${stamp}.json`);
 fs.mkdirSync(path.dirname(reportPath), { recursive: true });
 fs.writeFileSync(
   reportPath,
-  `${JSON.stringify({ dataset: path.basename(datasetPath), budgetMs: args.budget, repeat: args.repeat, total, matched: matchedCount, accuracy, records }, null, 2)}\n`,
+  `${JSON.stringify({ dataset: datasetLabel, budgetMs: args.budget, repeat: args.repeat, total, matched: matchedCount, accuracy, records }, null, 2)}\n`,
   "utf8",
 );
 console.log(`报告: ${reportPath}`);

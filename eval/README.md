@@ -14,6 +14,8 @@ node scripts/eval-offline.mjs --dataset eval/dataset.jsonl --limit 3
 node scripts/eval-offline.mjs --dataset eval/dataset.jsonl --repeat 2
 # 只重跑某一题
 node scripts/eval-offline.mjs --dataset eval/dataset.jsonl --only q04
+# 临时单题：不写进数据集，跑完直接判（不带 --gold 就只回显答案）
+node scripts/eval-offline.mjs --ask "问题原文" --gold "标准答案"
 ```
 
 参数：
@@ -25,6 +27,7 @@ node scripts/eval-offline.mjs --dataset eval/dataset.jsonl --only q04
 | `--budget` | 65000 | 单题预算（毫秒），默等于线上纯文本档 65s |
 | `--repeat` | 1 | 每题重复跑几次（看稳定性） |
 | `--only` | — | 只跑指定 id |
+| `--ask` / `--gold` | — | 临时单题：`--ask "问题" --gold "答案"`，不写数据集也直接判 |
 
 每题都是**真的启动 `./dsh prompt "<问题>"`**，只认 stdout 里的 `<hb_result>{...}</hb_result>`，
 和平台调用方式一致，所以离线的结论对线上有效。
