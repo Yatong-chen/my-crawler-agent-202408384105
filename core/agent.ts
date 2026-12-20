@@ -249,6 +249,8 @@ export class MinimalAgent {
 
   async run(query: string, options: AgentOptions = {}): Promise<AgentRunResult> {
     const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
+    /** 收口预留随预算缩放：44s 的图片题留 14s 就把取证时间挤没了，100s 的文本题留 14s 刚好。 */
+    const finalReserve = Math.min(FINALIZE_RESERVE_MS, Math.max(6_000, Math.round(budgetMs * 0.14)));
     /** 平台下发“时间到了，只输出最终答案”时，退回一次工具轮 + 一次落笔，别再开新检索。 */
     const finalOnly = FINAL_ONLY_PROMPT.test(query);
     this.finalOnly = finalOnly;
@@ -320,7 +322,7 @@ export class MinimalAgent {
     while (steps < maxSteps + 2 * selfChecks + extraTurns) {
       const remaining = deadline - Date.now();
       // 收口阶段要留出一次模型调用的时间：预算不够就直接跳出，别把最后一次作答也挤掉
-      if (remaining < FINALIZE_RESERVE_MS) {
+      if (remaining < finalReserve) {
         notes.push(`剩余预算 ${remaining}ms，进入收口阶段`);
         forcedFinal = answer.trim().length === 0;
         break;
@@ -342,7 +344,7 @@ export class MinimalAgent {
         reply = await this.llm.chat(conversation, {
           tools: this.specs(),
           toolChoice: choice,
-          timeoutMs: Math.min(remaining - FINALIZE_RESERVE_MS, 30_000),
+          timeoutMs: Math.min(remaining - finalReserve, 30_000),
         });
         forceToolCall = false;
       } catch (error) {
@@ -376,7 +378,7 @@ export class MinimalAgent {
         if (
           emptyReplies < MAX_EMPTY_REPLIES
           && extraTurns < MAX_EXTRA_TURNS
-          && deadline - Date.now() > FINALIZE_RESERVE_MS + 5_000
+          && deadline - Date.now() > finalReserve + 5_000
         ) {
           emptyReplies += 1;
           extraTurns += 1;
@@ -408,7 +410,7 @@ export class MinimalAgent {
         // 否则这次唯一的作答机会就被“要求重新落笔”吃掉，答案只能靠旧正文兜底。
         const canExtendFinal = finalTurn
           && extraTurns < MAX_EXTRA_TURNS
-          && deadline - Date.now() > FINALIZE_RESERVE_MS + 6_000;
+          && deadline - Date.now() > finalReserve + 6_000;
         if (hasToolCallMarkup(draft) && dsmlRounds < MAX_DSML_ROUNDS && (!finalTurn || canExtendFinal)) {
           const recovered = parseDsmlToolCalls(draft);
           const known = recovered.calls.filter((call) => this.tools.has(call.name));
@@ -535,7 +537,7 @@ export class MinimalAgent {
     // ---- 兜底：整轮下来模型一次工具都没调（例如网关不支持 required）时，
     //      再明确要求它先检索一次，保证检索确实由模型发起、网关能记录到。 ----
     //      平台已经说了“时间到了”就不再补检索：那一轮的工具结果平台收不到，只会把答案挤掉。
-    if (toolCalls === 0 && !finalOnly && deadline - Date.now() > FINALIZE_RESERVE_MS) {
+    if (toolCalls === 0 && !finalOnly && deadline - Date.now() > finalReserve) {
       try {
         const reply = await this.llm.chat(
           [
@@ -545,7 +547,7 @@ export class MinimalAgent {
           {
             tools: this.specs(),
             toolChoice: "required",
-            timeoutMs: Math.min(deadline - Date.now() - FINALIZE_RESERVE_MS, 25_000),
+            timeoutMs: Math.min(deadline - Date.now() - finalReserve, 25_000),
           },
         );
         this.trace?.assistant(reply.content ?? "");

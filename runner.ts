@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { config as loadEnv } from "dotenv";
 import { MinimalAgent } from "./core/agent.ts";
 import { isNonAnswer } from "./core/answer.ts";
+import { hasImageAttachments } from "./core/attachment.ts";
 import { stripToolCallMarkup } from "./core/dsml.ts";
 import { LlmClient, llmUsage, resolveLlmConfig } from "./core/llm.ts";
 import { log, setLogSink } from "./core/log.ts";
@@ -71,12 +72,18 @@ function parseArgs(argv: string[]): RunnerArgs {
 const args = parseArgs(process.argv.slice(2));
 const startAt = Date.now();
 /**
- * 单题预算。平台单题硬上限是 180s（启动预检页写明），Trace 里那句“时间到了，现在只输出最终答案”
- * 其实是我们自己的收口提示词，不是平台注入的死线——之前按 35s 推算的 36s 预算是误判，
- * 白白把每题砍在半途。现在给 100s：轮内取证到 86s，剩下 14s 收口落笔，
- * 进程整体约 105~110s，仍稳稳落在 180s 以内。
+ * 单题预算，按题型分两档：
+ *
+ * - 带图片的题：平台的启动预检（image-001）给的是 60s 硬上限，超时直接终止、整轮跑不起来。
+ *   实测 36s 预算能过预检，100s 必死，所以图片题压到 44s（进程整体约 48~50s，留出安全余量）。
+ * - 纯文本题：平台单题上限 180s，Trace 里那句“时间到了，现在只输出最终答案”是我们自己的
+ *   收口提示词，不是平台注入的死线。给 100s：轮内取证到 86s，剩下 14s 收口落笔，
+ *   进程整体约 105s，仍在 180s 以内。
  */
-const budgetMs = clamp(Number(process.env.AGENT_BUDGET_MS ?? 100_000), 12_000, 150_000);
+const hasImage = hasImageAttachments(args.prompt);
+const budgetMs = hasImage
+  ? clamp(Number(process.env.AGENT_BUDGET_MS ?? 44_000), 12_000, 52_000)
+  : clamp(Number(process.env.AGENT_BUDGET_MS ?? 100_000), 12_000, 150_000);
 const tracePath = path.resolve(process.env.HB_TRACE_PATH ?? "agent_trace.jsonl");
 const trace = new TraceRecorder(tracePath);
 const answerPath = path.resolve("answer.txt");
