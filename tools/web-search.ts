@@ -47,6 +47,13 @@ export interface SearchReport {
   readonly queries: readonly string[];
   readonly hits: readonly SearchHit[];
   readonly backends: readonly BackendReport[];
+  /** 题干关键词在前几条结果里的覆盖率（0–1）；用来判断“条数够但内容不对”。 */
+  readonly coverage: number;
+  /**
+   * 转载站直链。榜单/名单题在原站（微博）被风控时，榜单截图只有转载页上有；
+   * 这些直链单独拎出来，免得被融合列表里的搜索引擎跳转链（百度 /link、Bing /ck）挤掉。
+   */
+  readonly mirror?: readonly SearchHit[];
 }
 
 /** 一轮后端执行的结果（主后端与备用后端共用）。 */
@@ -529,6 +536,101 @@ export function variantQueries(query: string): string[] {
   return list.slice(0, 2);
 }
 
+/** 榜单/名单类对象词：题目点到这些词时，答案通常在“一张排名截图”里。 */
+const LIST_WORD = /互动榜|粉丝榜|榜单|排行榜|排名榜|获奖名单|名单|排行|排名|TOP\s*\d+/i;
+
+/**
+ * 榜单/名单题的「转载站」检索式。
+ *
+ * 起因：这类题的原始证据是微博里的一张榜单截图，而微博原站对机房 IP 一律风控
+ * （移动 API 432、首页 302），榜单截图却在 sina.cn 这类转载站被整张搬了过来，
+ * 正文和配图都能直接抓。所以在“榜单/名单 + 年月（或微博这类站内载体）”这种题形上，
+ * 额外补一条带 site: 限定的检索式，命中率比在原站硬撞高得多。
+ *
+ * 这里只做字形拼接（实体名 + 月 + 榜单类词），不写死任何账号、URL 或答案；
+ * 拼不出实体名（题面没用「」/“”/ @ 点名）时返回 null，让模型按原路径走。
+ */
+interface MirrorParts {
+  /** 题面点名的账号/品牌。 */
+  readonly entity: string;
+  /** 榜单所属月份；题面没写月份时为 null。 */
+  readonly month: number | null;
+  readonly listWord: string;
+}
+
+/** 从题面抽出“实体名 + 月份 + 榜单类词”，抽不出就返回 null。 */
+function mirrorParts(query: string): MirrorParts | null {
+  const text = query.replace(/\s+/g, " ").trim();
+  // 已经是带 site: 限定的检索式，不必再补一条同样限定的
+  if (/\bsite:/i.test(text)) return null;
+  if (!LIST_WORD.test(text)) return null;
+  const month = text.match(/(\d{1,2})\s*月/);
+  // 至少要有“月份”或“微博/超话”这类站内线索，否则转载站未必收录这张图
+  if (month === null && !/微博|超话|weibo\.com/i.test(text)) return null;
+
+  const quoted = text.match(/[「“"]([^」”"]{2,20})[」”"]/);
+  const handle = text.match(/@([^\s，。、）)]{2,20})/);
+  // 题面没加引号时（“BILE比乐宠食 2026年9月 粉丝互动榜”），取月份之前的那一段，
+  // 再去掉“微博/博主/公布的/粉丝/榜单”这类通用词，剩下的就是账号或品牌名。
+  const head = text.split(/(?:\d{4}\s*年)?\s*\d{1,2}\s*月/)[0] ?? text;
+  const fromHead = head
+    .replace(/微博|博主|账号|官方|公布|发布|粉丝|互动|超话|榜单|排行榜|排名|榜|中|的|在/g, " ")
+    .replace(/[「」“”"'《》【】（）()、，,。；;：:]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const entity = (quoted?.[1] ?? handle?.[1] ?? fromHead).trim();
+  if (entity.length < 2 || entity.length > 20) return null;
+
+  return {
+    entity,
+    month: month === null ? null : Number(month[1]),
+    listWord: LIST_WORD.exec(text)?.[0] ?? "榜单",
+  };
+}
+
+export function mirrorSiteQuery(query: string): string | null {
+  const parts = mirrorParts(query);
+  if (parts === null) return null;
+  const tail = [parts.month === null ? null : `${parts.month}月`, parts.listWord]
+    .filter((item): item is string => item !== null);
+  return `site:sina.cn ${[parts.entity, ...tail].join(" ")}`;
+}
+
+/**
+ * 榜单题的转载站检索式，最多两条。
+ *
+ * 起因：这类帖子的标题几乎都是「9月互动榜新鲜出炉」「11月粉丝互动榜单公布」这种固定搭配。
+ * 裸词检索时，搜索引擎会把“最新一期”和“账号聚合页”排在前面，当期那篇排不进前几条；
+ * 把「月 + 榜单类词」整体加引号后，当期详情页就能顶到前三位。
+ * 第二条只在题面给了月份时生成，加引号的只是题面自己的词，不含任何写死的标题。
+ */
+export function mirrorSiteQueries(query: string): string[] {
+  const parts = mirrorParts(query);
+  const base = mirrorSiteQuery(query);
+  if (parts === null || base === null) return [];
+  const list = [base];
+  if (parts.month !== null) list.push(`site:sina.cn ${parts.entity} "${parts.month}月${parts.listWord}"`);
+  return list;
+}
+
+/** 转载页排序：详情页在前，账号聚合页（/media/…、/u/…）在后——聚合页只有帖子链接和头像，没有榜单图。 */
+function mirrorRank(url: string): number {
+  return /\/media\/|\/u\/|profile|\/user\/|\/search|\/tags?\//i.test(url) ? 2 : 1;
+}
+
+/** 转载站命中 → 单独一列直链（去重、详情页优先、最多 6 条）。 */
+function mirrorHitsOf(citations: readonly Citation[]): SearchHit[] {
+  const seen = new Set<string>();
+  const items: SearchHit[] = [];
+  for (const citation of citations) {
+    const key = urlKey(citation.url);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ ...citation, score: 0, backends: ["firecrawl"] });
+  }
+  return items.sort((a, b) => mirrorRank(a.url) - mirrorRank(b.url)).slice(0, 6);
+}
+
 /** 检索里没有信息量的词，留着只会让相关性打分失真。 */
 const STOPWORDS = new Set([
   "多少", "几个", "几家", "几次", "什么", "怎么", "如何", "哪些", "哪个", "是否",
@@ -654,6 +756,16 @@ export function fuse(
   const scored = [...buckets.values()]
     .map((item) => {
       let score = item.score + (item.backends.size - 1) * 0.05;
+      // 词面覆盖：命中的题干词越多，越可能是真正的目标页。
+      // 中文查询里 Bing 常把“盛胜利”退回成“盛（汉字）”“盛姓”这类单字词条，
+      // 而 360 给的「盛胜利_360百科」词面覆盖更高——这一步就是把后者顶上来。
+      if (tokens.length > 0) {
+        const text = `${item.title} ${item.snippet ?? ""}`.toLowerCase();
+        const matched = tokens.filter((token) => text.includes(token.toLowerCase())).length;
+        score += (matched / tokens.length) * 0.05;
+        // 两个词以上却只命中一个，基本是同音字/单字擦边结果
+        if (tokens.length >= 2 && matched <= 1) score *= 0.5;
+      }
       // 字典站给不了事实答案；站点首页里通常也没有具体数据
       if (DICTIONARY_HOSTS.test(item.url)) score *= 0.3;
       // 栏目列表页保留但降权：正文页优先，需要数条数时模型仍能拿到栏目入口
@@ -673,12 +785,15 @@ export function fuse(
         backends: [...item.backends],
       };
     })
-    // 过滤搜索引擎自身的广告中转页（可用的 /link 跳转除外）与站内列表页
+    // 过滤搜索引擎自身的跳转壳与站内搜索页
     .filter((item) => {
       try {
         const parsed = new URL(item.url);
         const host = parsed.hostname.replace(/^www\./, "");
-        if (host === "bing.com" || host === "so.com") return parsed.pathname.startsWith("/link");
+        // 搜索引擎的跳转壳一律丢弃：360 的 so.com/link?m= 是加密跳转（服务端会落到 hao.360.com），
+        // bing 的 /link 也常带 cookie 校验。抓不到真页面的链接留在结果里，
+        // 只会让模型把有限预算反复撞在同一堵墙上（web_fetch 那边本来就是直接拒绝）。
+        if (host === "bing.com" || host === "so.com") return false;
         // 搜索引擎自己的跳转壳（Google 的 /goto、/url，DDG 的 /l），抓不到真页面
         if (/(^|\.)google\.[a-z.]+$/.test(host) || /(^|\.)googleusercontent\.com$/.test(host)) return false;
         if (host === "duckduckgo.com" && parsed.pathname.startsWith("/l")) return false;
@@ -691,8 +806,12 @@ export function fuse(
     .sort((a, b) => b.score - a.score);
 
   const relevant = scored.filter((hit) => isRelevant(hit, tokens));
-  // 相关结果太少说明过滤过严，退回完整列表，避免把有效信息丢掉
-  return (relevant.length >= 3 ? relevant : scored).slice(0, limit);
+  // 相关结果少的时候也不要整盘换成擦边结果：把相关的排在最前，剩下的当补充。
+  // 以前“不足 3 条就退回完整列表”，结果「盛（汉字）_百度百科」这类页面排在第一，
+  // 模型照着它去抓，一条正文都没读到。
+  if (relevant.length === 0) return scored.slice(0, limit);
+  const rest = scored.filter((hit) => !relevant.includes(hit));
+  return [...relevant, ...rest].slice(0, limit);
 }
 
 interface CacheEntry {
@@ -703,6 +822,22 @@ interface CacheEntry {
 const cache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 120_000;
 
+/**
+ * Firecrawl 按次计费，“相关性低就补一次”的触发面比原来宽，必须给个上限：
+ * 一道题里补太多次，额度会被同一题吃光。
+ */
+const SPREAD_MAX = Number(process.env.FIRECRAWL_SPREAD_MAX ?? 4);
+let spreadUsed = 0;
+
+function spreadBudgetLeft(): boolean {
+  const cap = Number.isFinite(SPREAD_MAX) && SPREAD_MAX > 0 ? Math.trunc(SPREAD_MAX) : 4;
+  return spreadUsed < cap;
+}
+
+function noteSpreadUsed(): void {
+  spreadUsed += 1;
+}
+
 export interface MultiSearchOptions {
   readonly limit?: number;
   readonly timeoutMs?: number;
@@ -710,18 +845,47 @@ export interface MultiSearchOptions {
   readonly useCache?: boolean;
 }
 
+/** 相关度门槛：前几条结果对题干关键词的覆盖率低于这个值，就认为“条数够、内容不对”。 */
+const MIN_COVERAGE = 0.45;
+/** 覆盖率只看前几条，够用且不受长尾噪声影响。 */
+const COVERAGE_SAMPLE = 5;
+/** 覆盖率统计最多用几个关键词，避免超长题干把分母拉爆。 */
+const COVERAGE_TOKENS = 14;
+
+/**
+ * 关键词覆盖率：题干里的关键词有多少在前几条结果的标题/摘要里出现过。
+ * 存在的意义是识别“返回了 10 条、但全是品牌首页/百科”的情况——
+ * 这类结果条数够、却不是题目要的那篇文章，只数条数会漏掉。
+ */
+export function keywordCoverage(hits: readonly SearchHit[], query: string): number {
+  const tokens = queryTokens(query).slice(0, COVERAGE_TOKENS);
+  if (tokens.length < 3) return 1;
+  if (hits.length === 0) return 0;
+  const text = hits
+    .slice(0, COVERAGE_SAMPLE)
+    .map((hit) => `${hit.title} ${hit.snippet ?? ""}`)
+    .join(" ")
+    .toLowerCase();
+  const matched = tokens.filter((token) => text.includes(token.toLowerCase())).length;
+  return matched / tokens.length;
+}
+
 /**
  * 本地结果够不够用？不够才值得花一次 Firecrawl 额度。
- * 判定只跟“结果数量/后端成败”有关，不涉及题目类型。
+ * 除了“条数太少/后端全挂”，还要看“条数够但对不上题干”——
+ * 机房 IP 下 bing 经常把长尾问题退化成品牌页（Anthropic 官网、百科），
+ * 十条都不含题目要的那篇文章，此时靠换词是换不出来的，必须换索引源。
  */
 function needsSupplement(
   localHits: number,
   fused: readonly SearchHit[],
   reports: ReadonlyMap<string, { readonly ok: boolean }>,
+  query: string,
 ): boolean {
   if (localHits === 0) return true;
   if (reports.size > 0 && [...reports.values()].every((item) => !item.ok)) return true;
-  return fused.length < 3;
+  if (fused.length < 3) return true;
+  return keywordCoverage(fused, query) < MIN_COVERAGE;
 }
 
 /** 把外部（工具级 deadline）信号转发到本次检索自己的 controller 上。 */
@@ -843,6 +1007,34 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
     }
   }
 
+  // 榜单/名单题：原站（微博）对机房 IP 风控，转载页的正文 + 榜单截图才是能读的证据。
+  // 只对 Firecrawl 生效、只在这种题形上触发，普通题不多花额度。
+  const mirrorQueries = mirrorSiteQueries(query);
+  let mirror: SearchHit[] = [];
+  if (mirrorQueries.length > 0 && hasFirecrawl() && firecrawlMode() !== "off" && spreadBudgetLeft()) {
+    const collected: Citation[] = [];
+    for (const variant of mirrorQueries) {
+      if (!spreadBudgetLeft()) break;
+      const startedAt = Date.now();
+      const extra = await firecrawlSearch(variant, Math.max(limit, 8), Math.min(timeoutMs, 12_000));
+      noteSpreadUsed();
+      const ms = Date.now() - startedAt;
+      const citations = extra.ok ? firecrawlCitations(extra.hits) : [];
+      if (citations.length === 0) continue;
+      log(dim(`  [search] 转载站补路 ${citations.length} 条 · ${variant} · ${ms}ms`));
+      collected.push(...citations);
+      contributions.push({ backend: "firecrawl", weight: FIRECRAWL_WEIGHT, hits: citations });
+      const previous = reports.get("firecrawl");
+      reports.set("firecrawl", {
+        ok: true,
+        count: (previous?.count ?? 0) + citations.length,
+        ms: Math.max(previous?.ms ?? 0, ms),
+      });
+    }
+    // 直链单独留一份：融合排序会被百度/Bing 的跳转链挤占，不能靠它保证当期转载页排在前面
+    mirror = mirrorHitsOf(collected);
+  }
+
   let hits = fuse(contributions, limit, query);
 
   // 一级兜底：主后端全被风控、或者结果太少时，换备用后端再跑一轮（本地后端，不烧 Firecrawl 额度）。
@@ -893,9 +1085,10 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
   // 这里不预取、不批量补，也不在失败后重试——额度要留给真正需要的题。
   if (mode === "on_demand") {
     const localHits = contributions.reduce((sum, item) => sum + item.hits.length, 0);
-    if (needsSupplement(localHits, hits, reports)) {
+    if (needsSupplement(localHits, hits, reports, query) && spreadBudgetLeft()) {
       const startedAt = Date.now();
       const extra = await firecrawlSearch(queries[0], Math.max(limit, 8), Math.min(timeoutMs, 12_000));
+      noteSpreadUsed();
       const ms = Date.now() - startedAt;
       const citations = extra.ok ? firecrawlCitations(extra.hits) : [];
       if (citations.length > 0) {
@@ -911,9 +1104,12 @@ export async function multiSearch(query: string, options: MultiSearchOptions = {
 
   const report: SearchReport = {
     query,
-    queries,
+    // 转载站那几条检索式也列出来：模型能看出“这一轮多了条站内转载路”，不会把它当成自己没搜过的结果
+    queries: [...queries, ...mirrorQueries],
     hits,
     backends: [...reports.entries()].map(([name, value]) => ({ name, ...value })),
+    coverage: keywordCoverage(hits, query),
+    ...(mirror.length > 0 ? { mirror } : {}),
   };
 
   if (cache.size > 50) cache.clear();
@@ -950,12 +1146,27 @@ const ALL_BLOCKED_ADVICE = [
   "④ 已经有两三个可靠页面时，直接据此作答，不要继续耗检索额度。",
 ].join("\n");
 
+/** 转载站直链单列一段：这些链接不经搜索引擎跳转，正文和榜单截图都在这儿。 */
+function renderMirror(report: SearchReport): string {
+  const mirror = report.mirror;
+  if (mirror === undefined || mirror.length === 0) return "";
+  return [
+    "站内转载直链（原站被风控时的替代入口，榜单截图/正文就在这些页里）：",
+    "先抓这几条，不要去抓上面列表里的搜索跳转链（xxx/link?url=…、xxx/ck/a…），跳转链大多落到百科/投诉页或直接 404。",
+    ...mirror.map((hit, index) => `M${index + 1}. ${hit.title}\n    ${hit.url}`),
+  ].join("\n");
+}
+
 /** 把融合结果渲染成给模型看的文本。 */
 export function renderHits(report: SearchReport): string {
+  const mirrorBlock = renderMirror(report);
   if (report.hits.length === 0) {
     const allFailed = report.backends.length > 0 && report.backends.every((item) => !item.ok);
-    return `检索式「${report.query}」没有返回结果（后端状态：${describeBackends(report)}）。\n`
-      + (allFailed ? ALL_BLOCKED_ADVICE : NO_RESULT_ADVICE);
+    return [
+      `检索式「${report.query}」没有返回结果（后端状态：${describeBackends(report)}）。`,
+      ...(mirrorBlock.length > 0 ? ["", mirrorBlock] : []),
+      allFailed ? ALL_BLOCKED_ADVICE : NO_RESULT_ADVICE,
+    ].join("\n");
   }
 
   const lines = report.hits.map((hit, index) => {
@@ -974,7 +1185,29 @@ export function renderHits(report: SearchReport): string {
     `检索式: ${report.queries.join(" | ")}`,
     `后端状态: ${describeBackends(report)}`,
     "",
+    ...(mirrorBlock.length > 0 ? [mirrorBlock, ""] : []),
     lines.join("\n\n"),
+    "",
+    "摘要用法：标题/摘要里出现的完整日期（年月日）、带单位的精确数值就是页面原文片段，可以直接当答案用；",
+    "只有残缺值（约/多所/近期/2017年这类）或与题干里的对象对不上时，才需要打开正文页核对。",
+    ...(report.coverage < MIN_COVERAGE ? ["", lowCoverageAdvice(report.coverage)] : []),
+  ].join("\n");
+}
+
+/**
+ * 覆盖率过低时的换路建议。
+ * 这时的典型症状是“返回了十条、都是同名品牌页/百科/首页”，说明索引里根本没有题目要的那篇文章，
+ * 再在同一个索引里换词是无用功，得换索引源或换语言。
+ */
+function lowCoverageAdvice(coverage: number): string {
+  return [
+    `相关性提示：这些结果与题干关键词的重合度只有 ${Math.round(coverage * 100)}%（多数是品牌首页/百科/同名报道），`
+      + "大概率不是题目要的那篇文章，别按“最新一篇”挑一篇顶替。",
+    "换路建议：",
+    "① 把关键概念换成英文（原文常是英文文章/研究博客，中文检索词命中率很低）；",
+    "② 用 site: 限定到发布方域名，或直接抓发布方的博客/研究栏目列表页；",
+    "③ 官方内容常不在新闻站：公司博客、研究博客、子域（如 xxx.example.com）都要试；",
+    "④ 已有多篇二手报道讲了同一件事时，抓其中一篇正文即可，不必非找到官方原文。",
   ].join("\n");
 }
 
@@ -1024,6 +1257,7 @@ export const webSearchTool: ToolDefinition = {
         queries: report.queries,
         backends: report.backends,
         hits: report.hits.length,
+        mirror: report.mirror?.length ?? 0,
         okBackends,
         usable,
         allBackendsFailed,

@@ -17,27 +17,53 @@ import { dim, log, logTool, yellow } from "./log.ts";
 import { buildUserContent, stripImageMarkup } from "./attachment.ts";
 import { MAX_ANSWER_CHARS, isNonAnswer, isPlaceholderAnswer, isPlanSentence, normalizeGroupedAnswer, toTerseAnswer } from "./answer.ts";
 import { FINAL_ONLY_PROMPT, focusExcerpt, keywordsOf } from "./excerpt.ts";
-import { checkGrounding, extractEvidenceAnswer, reviewAnswer } from "./verify.ts";
+import { planSubjects, searchSubjectGap } from "./subjects.ts";
+import { chineseNameHints, gapHints, orgNamesFromQuestion } from "./gap.ts";
+import { rankSnippetFacts, renderSnippetFacts, snippetDateAnswer, snippetFactsOf } from "./snippet.ts";
+import type { SnippetFact } from "./snippet.ts";
+import { checkAnswerOrder, checkDateSubjectBinding, checkGrounding, checkNameGrounding, checkSubjectGrounding, extractBoundDates, extractEvidenceAnswer, requiredSubAnswers, reviewAnswer } from "./verify.ts";
 import type { EvidenceProfile } from "./verify.ts";
 import { hasToolCallMarkup, parseDsmlToolCalls, stripToolCallMarkup } from "./dsml.ts";
-import type { LlmClient, LlmReply, LlmToolCall } from "./llm.ts";
+import type { ChatOptions, LlmClient, LlmReply, LlmToolCall } from "./llm.ts";
 import { looksIrrelevant, rankImagesByRelevance, readChartImage, visionCallsLeft } from "../tools/vision.ts";
 import type { TraceRecorder } from "./trace.ts";
 import type { AgentRunResult, Citation, ToolContext, ToolDefinition, ToolOutcome } from "./types.ts";
 
 const DEFAULT_MAX_STEPS = 8;
 const DEFAULT_BUDGET_MS = 100_000;
-const MAX_TOOL_RESULT_CHARS = 5_000;
+const MAX_TOOL_RESULT_CHARS = 3_200;
 /** 收口预留：最后一次模型调用必须落在预算内，否则会被看门狗掐断、答案变成致歉文本。 */
-const FINALIZE_RESERVE_MS = 14_000;
+const FINALIZE_RESERVE_MS = 11_000;
 /** 单题最多检索次数：够覆盖 3~4 轮不同角度的改写，又不至于把预算烧光。 */
 const MAX_SEARCH_CALLS = 10;
 /** 单题工具调用总上限（含抓取），超了就强制作答，防止在反爬站点上反复尝试。 */
 const MAX_TOOL_CALLS = 30;
 /** 作答前自检最多打回几次：一次是核对，两次是补证据，再多就只是在烧预算。 */
 const MAX_SELF_CHECK = 2;
+/** 拉黑域名“放行一次”的最低剩余预算：不够覆盖一次渲染抓取就别放行，直接跳过。 */
+const DEAD_HOST_RETRY_RESERVE_MS = 15_000;
+/**
+ * 抓回来的是“登录墙/匿名被拒”页。
+ * 这类失败和“这一页恰好空”不同：同一个域名的每个地址都会一样被拦，
+ * 逐个 URL 再试只会重复付一次渲染超时。
+ */
+const LOGIN_WALL_OUTCOME = /需要登录才能看内容|需要登录\s*Cookie|拒绝非浏览器请求|登录后(?:才能)?查看/i;
+/**
+ * “字段缺口”补查最多几轮。
+ *
+ * 和自检打回不同：自检是“你这条答案有没有出处”，这里是“你要的那一项你根本没给”。
+ * 多小问题两轮就够（每个对象一轮），再多就变成在预算里打转。
+ */
+const MAX_GAP_RECOVERY = 2;
+/**
+ * “要中文写法却只给了拉丁署名”最多补查几轮。
+ *
+ * 自检额度只有 2 次，碰上“顺序核对 + 姓名出处”这类提示，两次会被用光，
+ * 真正该做的“去机构报道里找中文字形”反而没机会执行；所以这一类单独给一轮。
+ */
+const MAX_NAME_RECOVERY = 1;
 /** 打回一次至少要留出这么多预算，否则不如直接收口。 */
-const SELF_CHECK_MIN_REMAIN_MS = 32_000;
+const SELF_CHECK_MIN_REMAIN_MS = 24_000;
 /** 正文里捡回工具调用最多执行几轮：够把被打断的检索接上，又不会变成死循环。 */
 const MAX_DSML_ROUNDS = 2;
 /**
@@ -47,6 +73,8 @@ const MAX_DSML_ROUNDS = 2;
 const GATE_STREAK_LIMIT = 3;
 /** 检索尝试总上限（含被拦截的），防止“拦了还搜”把预算拖干。 */
 const MAX_SEARCH_ATTEMPTS = 12;
+/** 同一站点路径连续失败几次就熔断：换 ID、换 ?page=2、换 ?hl= 这类重试一律无效。 */
+const FETCH_FAIL_LIMIT = 3;
 /** 模型返回空消息（网关偶发）时的重试上限：直接收口等于交白卷。 */
 const MAX_EMPTY_REPLIES = 2;
 /** 追加轮次总上限：DSML 抢救、空回复重试共用，防止把预算耗在无限续命上。 */
@@ -56,7 +84,7 @@ const MAX_EXTRA_TURNS = 6;
  * 6 次检索结果就有 3 万字符，很容易把上下文顶爆（网关会直接返回空消息），
  * 超了就把最早的工具结果压成摘要——证据本身另存一份，不影响出口兜底。
  */
-const CONTEXT_TOOL_CHARS = 24_000;
+const CONTEXT_TOOL_CHARS = 14_000;
 /** 压缩后每条工具结果保留的字数。 */
 const COMPACTED_TOOL_CHARS = 700;
 /** 连续几次检索没有带来任何新页面后，就停止换检索词，改为直接抓已找到的链接。 */
@@ -67,10 +95,89 @@ const FRUITLESS_SEARCH_LIMIT = 2;
  * 这只是题干形状的判定（问法里出现了图表/曲线/坐标这类词），不涉及任何具体题目内容；
  * 命中时，抓到的页面图片会自动送去读一次，而不是等模型自己想起来。
  */
-const CHART_QUESTION = /折线|曲线|柱状|条形图|散点|饼图|图表|图中|图内|上图|下图|横轴|纵轴|坐标轴?|数据点|刻度|epoch/i;
+export const CHART_QUESTION = /折线|曲线|柱状|条形图|散点|饼图|图表|图中|图内|上图|下图|横轴|纵轴|坐标轴?|数据点|刻度|epoch/i;
+
+/**
+ * 问“时间/日期”的题目。检索摘要里的完整日期对这类题是次级证据，
+ * 但问数值的题（点积分数、营收、条数）拿一堆发布日期去提示只会把模型带偏，
+ * 所以收口那段“摘要里的完整日期”只在日期题里摆出来。
+ */
+const DATE_QUESTION = /日期|时间|哪天|哪一年|几月|几年|年份|何时|什么时候|限期|截止/i;
+
+/**
+ * 问“数值”的题目。这类题一旦从一张图里读到成组数字，就没必要把整页图扫完：
+ * 剩下的视觉额度留给模型自己按需补读，比系统按顺序盲读更省时间。
+ */
+const NUMERIC_QUESTION = /多少|几个|几项|几分|数值|分数|比例|百分比|百分之|几倍|平均值|最大值|最小值|第几/i;
+
+/** 一段读数里出现了几个不同的数字（小数点后同值重复只算一个）。 */
+function distinctNumbers(text: string): number {
+  return new Set(text.match(/\d+(?:\.\d+)?/g) ?? []).size;
+}
+
+/**
+ * 文字里的月份集合：`9月`、`2026年11月`、`9.1-9.30` 都归到 {9} 这种两位以内数字上。
+ *
+ * 月榜、周榜、赛季榜每月都会重做一张图，结构和文案几乎一字不差，只有月份不同。
+ * 只靠“图上有没有名次”判断相关性，会把上个月那份名单当成本期答案
+ * （BILE 那题就踩过：题目问 9 月，读到的却是 12 月星光榜）。
+ */
+function monthOfText(text: string): readonly string[] {
+  const months: string[] = [];
+  const push = (raw: string): void => {
+    const value = String(Number(raw));
+    if (!months.includes(value)) months.push(value);
+  };
+  for (const hit of text.matchAll(/(\d{1,2})\s*月/g)) push(hit[1]);
+  // `9.1-9.30` / `10.1～10.31`：只取首段的月份，区间跨月时按起始月算
+  for (const hit of text.matchAll(/(\d{1,2})\.\d{1,2}\s*[-–~至]\s*\d{1,2}\.\d{1,2}/g)) push(hit[1]);
+  return months;
+}
+
+function isNumericQuestion(question: string): boolean {
+  return NUMERIC_QUESTION.test(question);
+}
+
+/** 装饰性图片（会员标、订阅按钮、头像、占位图）：读它们只会白白消耗视觉调用次数。 */
+const DECOR_IMAGE = /(vip_|aria|avatar|default|icon|logo|badge|sprite|placeholder|unsubscribe|subscribe|qrcode|share|1x1|yt3\.ggpht\.com|measurement|gen_204|beacon|analytic)/i;
+
+/**
+ * 需要“读名单/截图”的题目形态：榜单、排名、获奖名单、最高播放/最高赞这类。
+ * 这类题的答案常常只存在于帖子配的截图里（微博榜单帖的“榜单截图”、抖音主页截图），
+ * 正文只有一个“本月榜单前五名在这里”，光看文字只能瞎猜。
+ */
+const LIST_QUESTION = /榜单|排行|排名|名单|获奖|入榜|前十|前五|前三|第一名|第 1 名|TOP\s*\d+|获赞最高|播放量最高|点赞最多|粉丝最多/i;
+
+/**
+ * 问“某账号主页上公开标注的字段”的题目形态（年龄/所在地/粉丝数/简介）。
+ * 这类答案只存在于平台自己的主页页面上，百科词条、新闻稿一律没有；
+ * 而平台主页（抖音/知乎/微博…）匿名访问被反爬按住，只能靠“昵称 → 主页入口 → 渲染”这条链路。
+ */
+const PROFILE_QUESTION = /个人主页|主页上|主页公开|主页标注|上标注|标注的?年龄|标注的?所在地|简介|粉丝数|获赞数/i;
+
+/** 平台名 → 官方域名：只用于把“按昵称检索主页”限定到该平台，不涉及任何具体账号。 */
+const PLATFORM_DOMAINS: readonly { readonly name: RegExp; readonly host: string }[] = [
+  { name: /抖音|douyin/i, host: "douyin.com" },
+  { name: /知乎|zhihu/i, host: "zhihu.com" },
+  { name: /微博|weibo/i, host: "weibo.com" },
+  { name: /小红书|xiaohongshu/i, host: "xiaohongshu.com" },
+  { name: /B站|Bilibili|哔哩哔哩/i, host: "bilibili.com" },
+  { name: /YouTube|油管/i, host: "youtube.com" },
+];
+
+/** “平台主页地址”的通用形态：/user/<id>、share/user/<id>、@handle/videos、分享短链。 */
+const PROFILE_URL = /(\/user\/|share\/user|\/@[A-Za-z0-9_.-]+\/|\/u\/|v\.douyin\.com)/i;
 
 /** 连续几次“所有检索后端都失败”之后，就不要再把预算花在新的检索词上。 */
 const SEARCH_BLOCK_STREAK = 2;
+
+/**
+ * 搜索引擎的跳转壳链接里，只有“真抓不到”的才算壳：
+ *   - so.com/link?m=…（服务端跳转会落到 hao.360.com，抓不到）、Google 的 /url|/goto、DDG 的 /l、搜狗的 /link；
+ *   - 百度 /link?url=… 和 bing /ck 是正常的 302 中转，抓过去能落到真实站点。
+ * 之前把百度/Bing 也判成壳，导致“候选链接”列表在百度结果下永远是空的，模型只能反复换检索词。
+ */
+const REDIRECT_SHELL = /(?:^|\.)so\.(?:com|cn)\/link|(?:^|\.)sogou\.com\/link|(?:^|\.)google\.[a-z.]+\/(?:url|goto)|(?:^|\.)duckduckgo\.com\/l\//i;
 
 const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在用户消息里给出，你必须自己调用工具检索真实网页，再依据检索到的内容作答。
 
@@ -79,7 +186,11 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在�
 - 中文结果不理想时，换英文名、学科术语、机构全称再试；不要重复提交同一个检索词。
 - 打开具体的正文页（新闻、公告、词条、财报 PDF）；站内搜索页只有链接没有答案。
 - 栏目列表页（/list、/page/2 这类分页）不是垃圾页：题目要数条数、清点某时间段的全部通知时，列表页本身就是证据，打开它按日期逐条核对，必要时继续跟进详情页或下一页。
+- 翻页只用页面自己给出的“下一页/上一页/尾页”链接，或列表页里真实存在的分页地址；不要自己编 list2.htm、list35.htm 这种编号去猜。列表页返回的“本页日期范围”先用来看这一页是否落在题目要求的时间段内，落在区间内才逐条数日期。
+- 翻页前先看工具给的“本页日期范围”判断方向：目标月份比这一页新，就往更新的那页翻；比这一页旧，才往更旧的那页翻。方向翻反了会在旧条目里兜圈，永远到不了目标月份——看到“本页日期范围”已经比目标更旧，就该掉头，而不是顺着同一条链继续往下翻。
+- 数区间条数时，把每页数出来的条数记在心里（第 1 页 N1 条、第 2 页 N2 条…），最后相加；一页都没读到目标区间时要继续翻，翻完仍没有就写“无法确认”，不要交 0。
 - 打开失败（403、需要登录、JS 空壳）时换第三方汇总来源（新闻、公众号文章、论坛整理帖、百科），不要在同一个站点上反复尝试。这类站点的首页/栏目页/正文页往往还能抓，真正被封的是它的站内检索页（/search?q=）——不要对着检索页重试。
+- 抓到“正文只有一两百字、又没抽出任何列表条目”的页面时，它是 JS 渲染壳/登录墙，不是正文页：不要顺着它的 list2/list3/?page= 继续翻（同一套壳，换编号也一样），改抓检索结果里路径带着年月日目录或文章编号的详情页；工具会直接把这类候选列出来。
 - 一次检索只要最快的那几个后端回来了就会返回（慢的后端会被截掉），所以“某个后端没数据”不代表全网没有，往下看融合结果即可，别为了它重复检索。
 - 检索和时间都有上限：目标是拿到能支撑答案的证据，不是把所有链接都看完。
 - 工具调用必须走工具调用通道；不要用文字“模拟”工具调用。正文里出现工具调用标记（如 invoke name=）平台解析不到，这一轮等于空转。
@@ -88,10 +199,14 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在�
 - 检索额度用完、或者连续几次检索拿回的还是同一批链接时，工具会直接列出“还没打开过的候选链接”。这时不要再换检索词，改用 web_fetch 打开这些链接（正文页优先）看原文。
 - 先抓后搜：检索出候选链接后，最多再换一到两次措辞，就该打开最像正文的那一条。连搜三四次却一页正文都没打开，等于没读过材料，工具会直接拦下你的检索。
 - 问“播放量最高/排名第一/获赞最多/最早”这类题的，必须找到能逐条看到数值的榜单页或列表页，按条目数值比出来；只有摘要、没有条目数值时不许猜。
+- 列表页如果工具标注“不代表全量”，说明这一页只渲染了滚到过的那部分条目：不要换排序参数反复重试去“补全”（对端不会因此多给条目），直接按已加载条目里数值最大的那条作答；答案写这条视频/这条商品本身涉及的领域或主题，不要退化成整个频道、整个栏目是做什么的这类更宽的说法。
+- 题目同时点名了平台、时间（某年某月/某季度）和“榜单/排名/获奖名单/互动榜”这类对象时，第一条检索就把这几样拼成整句问（形如：实体名 + 年月 + 对象类型 + 平台），不要先搜一个宽泛的实体名再逐层缩小——站内榜单帖的标题往往就是这套词，整句命中率最高；整句没命中再退成“实体 + 对象类型”两个关键词。
+- 检索词拼的是题面里的实体、时间和对象类型，不要把整道题的问句原样贴进去；也不要为了命中某道题写成固定的站点、固定路径或固定答案。
 
 取证标准：
 - 事实一律以抓到的网页原文为准：数字、日期、人名、机构、编号都不要凭记忆补写或自行推算。
-- 检索摘要只能用来定位页面，不能当证据。涉及数量、日期、比例、人名、论文作者、机构名时，必须打开正文页核对原文。
+- 检索摘要分两级用：标题或摘要里出现完整的日期（年月日）、带单位的精确数值、完整人名/机构全名时，它就是页面原文的片段，可以直接当答案用（次级证据）；只有摘要给的是“约/多所/近期/2017年”这类残缺值、或与题干里的对象对不上时，才必须打开正文页核对。
+- 摘要或标题里同时出现两个日期时，先看题目问哪个：问“实际举行/报告日期”就取“时间：…”后面那个，问“发布/公布日期”就取“发表时间/发布时间”那个；标题写成“××× 2017年5月24日青年博士论坛预告”这种时，标题里那个日期就是活动日期。
 - 题目问的是某个实体的属性、而材料里先出现的是这个实体本身时：先确认这个实体是谁，再用确认后的名字检索该属性。
 - 数量题：先确认统计口径（栏目、时间范围、是否含子栏目、是否去重），再逐条数；不要用“多/约/若干”估计。
 - 数某个历史时间段（去年、上半年、上个月）的条数时，列表页默认只显示最近十几条，不要因为“这一页没看到”就写 0：先看页面声明的总数与分页，再翻到对应时间段的页。只有确认查过那个时间段仍然一条都没有，才写 0。
@@ -103,7 +218,14 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在�
 - 二手摘要经常把表头和单位省掉，涉及金额、数量时优先回到公告原文、新闻稿或 PDF 核对后再写。
 - 答案里的术语沿用材料原文的说法，不要换成口语化的近义描述。
 - 图表题：正文里没有曲线上/柱子上的数值。视觉读数说“这张图与题目无关”时，换一张图用 read_chart 再读，或抓页面里的原始数据链接（.ipynb/.csv）；读不到具体数值就不要凭空写。
+- 问“哪几个/哪些点”时逐个点比较，把符合的都写上；确实只有一个点符合（其余都明显相反、或两线重合判不出高低）时就只写那一个，不要为了凑数把不符合的也列上。
 - 问“哪几个点/分别哪几项”时，把每一个符合条件的值都写出来，不要用“1、2、3、4”这类序号占位。
+- 页面里的侧栏、“关注推荐/为你推荐/猜你喜欢”、页脚导航都不是正文：那里出现的账号名、人名、榜单名不能当答案（抓取结果会说明剔除了多少行）。人名只有出现在正文叙述里才算证据。
+- 题目指定了时间范围（某年某月、某个赛季）时，先核对页面发布时间是否落在范围内：去年同月发布的同名榜单/同名帖子不算，必须找到题目所指那一期。
+- 榜单/排名/名单题：名字常常只写在帖子配的截图里，正文只有“榜单在这里/见下图”。遇到这种正文，先 read_chart（mode=list）读正文配图，再决定答案；不要拿正文里凑巧出现的人名顶上。
+- 帖子原站抓不到时（登录墙、风控、只剩壳页），改用转载页：把“账号名/品牌名 + 年月 + 榜单名”和“新浪/搜狐/网易/百家号”这类转载站一起搜，转载页常把微博原帖的正文和榜单截图整张搬过来，正文和配图都能直接读；读到名单后先核对图上标注的月份是不是题目要的那一期，别拿上一期截图顶这一期。
+- 核对月份时用“次月发布”这条硬判据：月度榜单帖一般在次月初发（9 月榜对应 10 月上旬的帖子，11 月榜对应 12 月初的帖子）。转载页上标的是转载发布日，所以发布月应当比榜单月大 1；月份对不上就是上一期，直接换页，不要拿它的图作答。
+- 榜单/名单题的答案只写在截图里：图上逐行写着名次和昵称时，看到 No.1 对应那一行就按图作答；不要拿这个昵称去检索验证——昵称多半是自造词，搜不到是常态，不能因为“搜不到”就改答“无法确认”。
 
 作答前自检（在内部过一遍，不要写进答案）：
 - 把题目拆成几项要求：几个对象、什么时间范围、要数值还是名称、要不要换算口径；
@@ -128,16 +250,23 @@ const RECOVERY_INSTRUCTION = "你上一条不是答案（占位或放弃措辞�
 const PLAN_RECOVERY_INSTRUCTION = "你上一条写的是“我准备去查什么”的过程描述，不是答案，交上去是零分。现在只输出题目要的那一项：数值/日期/名称/短语，最多 30 字；不要说明你接下来要做什么，也不要解释依据。";
 
 /** 收口那一轮的统一指令：只输出可判分的短答案。 */
-const FINALIZE_INSTRUCTION = "时间到了，现在只输出最终答案：一个数值/日期/名称/短语，最多 30 字，不要解释、不要引用、不要换行；多个小问用「；」分隔。只用上面材料里出现过的最可信的那个值，绝不要写“未检索到”“无法确定”“时间不足”。";
+const FINALIZE_INSTRUCTION = "时间到了，现在只输出最终答案：一个数值/日期/名称/短语，最多 30 字，不要解释、不要引用、不要换行；多个小问用「；」分隔。优先用上面材料里出现过的最可信那个值；只有材料里确实没有与题目相关的值时，才写“无法确认”——绝不要凭空编一个数字来凑格式。";
 
 /** 预算快用完时的自检指令：只许在材料里核对，不许再检索。 */
 const EVIDENCE_ONLY_INSTRUCTION = "不要再去检索或抓取——时间和额度都快到边了。请只依据上面已经抓到的材料，把最贴近题目要求的那一个值写出来（数值/日期/名称/短语，最多 30 字）；材料只覆盖了一部分也要落笔，但不要写过程描述或工具调用标记。";
 
+/** 题目要中文写法、答案却只给了拉丁署名时的补查指令：给路，不给答案。 */
+const CN_NAME_RECOVERY_INSTRUCTION = "题目要的是中文字形，你给的是拉丁字母署名，这一问等于没答。请按下面给的路子再查一轮（可以检索、可以抓正文），把中文字形核出来：";
+
 /** 收口时从材料里“重新读一遍”的指令：只挑字面值，不推理、不补写。 */
 const DISTILL_INSTRUCTION = "下面是从网页抓到的材料。请只依据材料，写出题目要的那一项：数值/日期/名称/短语，最多 30 字，不要解释。材料里有多个候选值时，选与题目限定条件（时间范围、栏目、对象）最吻合的那个；材料里有的字面值优先，不要自己推算或补写。";
 
-/** 证据不足也必须落笔：判分只看字符串，写“不详”等于零分。 */
-const CANDIDATE_INSTRUCTION = "题目必须有一个具体答案。请从上面材料里出现过的名称、日期、数字中挑最可能的那一个直接输出：名称写全名，日期写年月日，数值带单位；最多 30 字，多个小问用「；」分隔。不要写“不详”“未知”“无法确定”“未检索到”这类措辞，也不要解释。";
+/**
+ * 证据不足时怎么落笔：从材料里挑最贴近的那一个值，但不许编。
+ * 原来这里明令禁止“无法确定/未检索到”，模型为了满足格式就自己造一个数
+ * （知乎那题先编 470、再编 1122），错得更离谱，也失去可复核性。
+ */
+const CANDIDATE_INSTRUCTION = "请从上面材料里出现过的名称、日期、数字中，挑与题目限定条件（时间范围、栏目、对象）最吻合的那一个直接输出：名称写全名，日期写年月日，数值带单位；最多 30 字，多个小问用「；」分隔。材料里确实找不到与题目相关的值时，写“无法确认”，不要编一个数字，也不要解释。";
 
 export interface AgentOptions {
   /** 整次运行的墙钟预算（毫秒）。 */
@@ -166,6 +295,10 @@ interface ToolExecution {
   readonly chartImages?: readonly string[];
   /** 与 chartImages 一一对应的图片说明（alt/图注），用来判断哪张图更像题目要的。 */
   readonly chartImageAlts?: readonly string[];
+  /** 正文里嵌的配图（榜单/名单截图通常在这里），与 chartImages 是子集关系。 */
+  readonly contentImages?: readonly string[];
+  /** 这次抓的是哪个地址：读图时拿它当 Referer，图床防盗链只认引用页的主站域名。 */
+  readonly url?: string;
 }
 
 /** 记录取证强度：只数“检索几次、打开几页、其中几页是列表页”。 */
@@ -186,10 +319,27 @@ export class MinimalAgent {
   private readonly tools = new Map<string, ToolDefinition>();
   /** 本次运行已跑过的检索式（归一化后），用于拦截重复检索。 */
   private readonly searchSeen = new Set<string>();
+  /** 本次运行实际发出的检索式原文：多主体题据此判断“哪个对象一次都没单独查过”。 */
+  private readonly searchQueries: string[] = [];
   /** 已跑过的检索式的字符二元组：用来识别“换引号/换语序”的近似重复检索。 */
   private readonly searchGrams: Set<string>[] = [];
   /** 检索结果里出现过、但还没抓过的候选链接：检索额度用完时交给模型直接抓。 */
   private readonly candidateUrls: string[] = [];
+  /**
+   * 检索摘要里出现过的完整日期（次级证据）。
+   *
+   * 摘要/标题是页面原文片段，正文抓成空壳时它往往就是唯一能拿到答案的地方；
+   * 只在这里攒着，收口时按题干关键词排序摆出来，不参与检索决策。
+   */
+  private readonly snippetEvidence: SnippetFact[] = [];
+  /**
+   * 每条候选链接对应的标题+摘要。
+   *
+   * 用来判断“这批检索结果是不是完全跑偏”：标题里连题干对象都没出现，
+   * 说明是撞了同名词条（问「方旭明」却拿回「金陵科技学院方旭明」）。
+   * 只有这种情况才放行额外一次检索，其余仍按“先抓后搜”的节奏走。
+   */
+  private readonly candidateText = new Map<string, string>();
   /** 连续几次检索没有带来任何新页面：到阈值后不再换检索词，改抓候选链接。 */
   private fruitlessSearches = 0;
   private searchCount = 0;
@@ -197,14 +347,33 @@ export class MinimalAgent {
   private fetchAttempts = 0;
   /** 已经压缩过几次上下文（写进诊断，便于复盘“空回复”是不是因为上下文太长）。 */
   private compactedAt = 0;
-  /** 检索被拦截的连续次数：到上限就关掉工具通道，逼模型基于已读材料落笔。 */
+  /** 检索被拦截的连续次数：到上限就关掉检索通道，但不关抓取。 */
   private gateStreak = 0;
   /** 检索尝试总数（含被拦截的）。 */
   private searchAttempts = 0;
   /** 工具通道是否已被强行关闭（进入“只能作答”阶段）。 */
   private toolsDisabled = false;
+  /**
+   * 检索通道是否已关闭（只停 web_search，web_fetch 照常可用）。
+   *
+   * 原来是到上限就把 toolsDisabled 置位、把所有工具一起关掉，结果模型连
+   * “把候选链接打开看一眼”都做不到，只能凭检索摘要瞎猜（MiniMax 那题就是这样
+   * 交了 1.16 亿美元）。检索该停，抓取不该停——答案就在正文里。
+   */
+  private searchDisabled = false;
   /** 本次运行已抓过的 URL，避免对着登录墙反复重试。 */
   private readonly fetchedUrls = new Set<string>();
+  /** 站点路径签名 → 连续失败次数：整类页面进不去时不再让模型换 id 重试。 */
+  private readonly fetchFailSignatures = new Map<string, number>();
+  /**
+   * 抓取失败/被拦截的次数。
+   *
+   * 只用来区分两种完全不同的状态：①原文里真的没有这条信息；②这一页根本没读到。
+   * 以前这两件事在提示里是一样的，模型读不到正文就写“材料中未给出”，
+   * 而“未给出”往往只是“没打开”。
+   */
+  private fetchFailed = 0;
+  private fetchBlocked = 0;
   /** 已经送去视觉读数的图片，避免同一张图反复读。 */
   private readonly visionUrls = new Set<string>();
   /** 连续“所有检索后端都失败”的次数：到阈值后切到直接抓取模式。 */
@@ -218,6 +387,33 @@ export class MinimalAgent {
   private finalOnly = false;
   /** 本次运行所有工具返回的原始文本（与 run 里的 evidence 是同一个数组，供出口兜底使用）。 */
   private evidenceRef: string[] = [];
+  /** 被采纳的视觉读数次数：图表题据此判断“一张图已经给全了多组数值”。 */
+  private visionAccepted = 0;
+  /**
+   * 域名 → 已抓到的“反爬壳页”次数。
+   *
+   * 判据只有一条通用形态：HTML 有几十 KB，抽出来的正文却只有几百字（正文/HTML < 3%）。
+   * 这种页每个地址返回的都一样（抖音主页就是这样：任何 user 链接都给同一份 72KB 壳），
+   * 同一域名出现两次就判定“这个站点从当前网络读不到内容”，之后直接跳过，
+   * 不再让模型把预算耗在换 id、换路径、换 UA 上。
+   */
+  private readonly shellHostHits = new Map<string, { pages: number; chars: number; bytes: number }>();
+  /** 已判定为反爬/登录墙的域名 → 判定依据（跳过时回给模型）。 */
+  private readonly deadHosts = new Map<string, string>();
+  /**
+   * 本轮已经拿到“解除拉黑、再试一次”机会的域名。
+   *
+   * 拉黑是按通用比例判据自动生成的（大 HTML + 极少正文），判据本身没问题，
+   * 但它判的是“直连抓不到”，不等于“换通道也读不到”——Firecrawl 带渲染和独立出口，
+   * 官方站点的栏目页、通知页常常只有它读得出来。所以每个域名在跳过前放行一次，
+   * 让 web_fetch 正常流程去跑（它内部本来就会先试 Firecrawl 再回退代理），
+   * 真的救不回来才彻底跳过，避免把预算反复烧在同一个站点上。
+   */
+  private readonly deadHostRetried = new Set<string>();
+  /** 主页字段题的路线提示是否已经给过一次（限一次，避免反复占篇幅）。 */
+  private profileHintShown = false;
+  /** 是否已经真的打开了平台主页（打开了就不再提示路线）。 */
+  private profileFetched = false;
 
   constructor(
     private readonly llm: LlmClient,
@@ -232,6 +428,51 @@ export class MinimalAgent {
 
   get toolNames(): string[] {
     return [...this.tools.keys()];
+  }
+
+  /** 抓取状态打包给自检用：让提示分得清“原文没有”和“这一页没读到”。 */
+  private fetchState(): { fetchFailed: number; fetchBlocked: number } {
+    return { fetchFailed: this.fetchFailed, fetchBlocked: this.fetchBlocked };
+  }
+
+  /**
+   * “字段缺口”补查：答案逐段都在说“材料里没有”时，把已定位的线索与通用检索式回灌给模型，
+   * 换它再查一轮——这类题的标准答案一般存在，只是还差一步（英文署名 → 中文写法、
+   * 数据库条目 → 机构公开页面）。
+   *
+   * 只负责把“缺什么、已有什么、还能怎么查”说清楚：不替模型挑值，也不注入任何题目、答案或站点。
+   * 返回是否真的发起了补查（发了就由调用方继续下一轮）。
+   */
+  private async tryGapRecovery(input: {
+    readonly answer: string;
+    readonly question: string;
+    readonly evidence: readonly string[];
+    readonly conversation: Record<string, unknown>[];
+    readonly notes: string[];
+    readonly deadline: number;
+  }): Promise<boolean> {
+    if (this.finalOnly) return false;
+    const hints = gapHints({
+      question: input.question,
+      answer: input.answer,
+      evidence: input.evidence,
+      diagnostics: this.fetchState(),
+    });
+    if (hints.length === 0) return false;
+    if (input.deadline - Date.now() < SELF_CHECK_MIN_REMAIN_MS) return false;
+
+    input.notes.push("答案只是“材料里没有”，已带着已定位的线索补一轮定向核验");
+    input.conversation.push({ role: "assistant", content: input.answer });
+    input.conversation.push({
+      role: "user",
+      content: [
+        "你刚才写的不是答案，而是“没查到”——这一项的标准答案是存在的，只是还没核出来。",
+        "用下面的线索和检索式继续查（可以检索、可以抓正文），不要再用同一个题名反复刷数据库：",
+        ...hints.map((hint) => `- ${hint}`),
+        "拿到具体值再落笔。如果确实打不开对应页面，就写出已经确认的部分（题名/编号/英文署名）并说明缺哪一项，不要整句只说“未给出”。",
+      ].join("\n"),
+    });
+    return true;
   }
 
   /**
@@ -273,8 +514,11 @@ export class MinimalAgent {
 
     const notes: string[] = [];
     this.searchSeen.clear();
+    this.searchQueries.length = 0;
     this.searchGrams.length = 0;
     this.candidateUrls.length = 0;
+    this.snippetEvidence.length = 0;
+    this.candidateText.clear();
     this.fruitlessSearches = 0;
     this.searchCount = 0;
     this.fetchAttempts = 0;
@@ -282,8 +526,18 @@ export class MinimalAgent {
     this.gateStreak = 0;
     this.searchAttempts = 0;
     this.toolsDisabled = false;
+    this.searchDisabled = false;
     this.fetchedUrls.clear();
+    this.fetchFailSignatures.clear();
+    this.fetchFailed = 0;
+    this.fetchBlocked = 0;
     this.visionUrls.clear();
+    this.visionAccepted = 0;
+    this.shellHostHits.clear();
+    this.deadHosts.clear();
+    this.deadHostRetried.clear();
+    this.profileHintShown = false;
+    this.profileFetched = false;
     this.searchBlockStreak = 0;
     this.toolCount = 0;
     this.lastAssistantText = "";
@@ -295,12 +549,20 @@ export class MinimalAgent {
     /** 去掉图片 Markdown 后的纯问句，避免把图片链接当关键词。 */
     const cleanQuery = stripImageMarkup(query);
     this.question = cleanQuery;
+    // 多主体题（分别/各自/两篇…）：解析出并列对象，用来提醒“每个对象各查一条”
+    const plan = planSubjects(cleanQuery);
+    /** 只提醒一次：补搜提示重复发会把预算烧在来回对话上。 */
+    let subjectNudged = false;
     let toolCalls = 0;
     let steps = 0;
     let answer = "";
     let forcedFinal = false;
     /** 作答前自检已经打回几次。 */
     let selfChecks = 0;
+    /** 字段缺口补查已经做了几轮。 */
+    let gapRecoveries = 0;
+    /** “要中文写法却只给了拉丁署名”的补查做了几轮。 */
+    let nameRecoveries = 0;
     /** 模型返回空消息已经重试几次。 */
     let emptyReplies = 0;
     /** 网关不认 tool_choice 时置位，后续一律用 auto。 */
@@ -355,14 +617,26 @@ export class MinimalAgent {
       // 长对话轮轮累积工具结果，调用前先收一次，避免上下文顶爆导致空回复
       this.compactConversation(conversation);
 
-      let reply;
+      let reply: LlmReply;
       try {
-        reply = await this.llm.chat(conversation, {
-          tools: this.specs(),
-          toolChoice: choice,
-          timeoutMs: Math.min(remaining - finalReserve, 30_000),
-        });
+        const attempt = await this.boundedChat(
+          conversation,
+          {
+            tools: this.specs(),
+            toolChoice: choice,
+            timeoutMs: Math.min(remaining - finalReserve, 30_000),
+          },
+          deadline - finalReserve,
+          notes,
+          `第 ${steps} 轮模型调用`,
+        );
         forceToolCall = false;
+        // 慢回复已经吃掉“收口预留”的时间：不能再等下一轮，直接去落笔
+        if (attempt === null) {
+          forcedFinal = answer.trim().length === 0;
+          break;
+        }
+        reply = attempt;
       } catch (error) {
         // 网关不认 tool_choice 时退回 auto，别让整题卡在同一轮
         if (choice !== "auto" && isToolChoiceRejection(error)) {
@@ -488,6 +762,39 @@ export class MinimalAgent {
         if (finalTurn && draft.trim().length === 0 && evidence.length > 0) {
           const distilled = await this.distillFromEvidence(cleanQuery, evidence, deadline, notes);
           if (distilled.length > 0) {
+            // 抽出来的若是“材料里没有”，那不是答案而是“还没核到”：
+            // 只要还有预算，就带着已定位的线索补一轮定向核验，别把这句话交上去。
+            if (
+              gapRecoveries < MAX_GAP_RECOVERY
+              && await this.tryGapRecovery({ answer: distilled, question: cleanQuery, evidence, conversation, notes, deadline })
+            ) {
+              gapRecoveries += 1;
+              // 加 2 才换得来“一轮能调工具”的机会：finalTurn 的判定是 steps >= 上限，
+              // 只加 1 的话下一轮仍是 finalTurn，模型还是没法检索
+              extraTurns += 2;
+              continue;
+            }
+            // 顺序枚举题只抽到一部分（两项只给一项）：先补查另一个对象，别把半份答案当完整答案
+            const needCount = requiredSubAnswers(cleanQuery);
+            if (
+              needCount > 0
+              && answerItems(distilled) < needCount
+              && gapRecoveries < MAX_GAP_RECOVERY
+              && !this.finalOnly
+              && deadline - Date.now() > SELF_CHECK_MIN_REMAIN_MS
+            ) {
+              gapRecoveries += 1;
+              extraTurns += 2;
+              notes.push(`只抽到 ${answerItems(distilled)}/${needCount} 项，已补一轮查剩下的对象`);
+              conversation.push({ role: "assistant", content: distilled });
+              conversation.push({
+                role: "user",
+                content: `题目按顺序问了 ${needCount} 项，你只答了 ${answerItems(distilled)} 项。`
+                  + "请把还没答的那一项单独查出来：用它的对象名/题名/编号在上文材料里找线索，或再检索一次；"
+                  + `然后按提问顺序用「；」把 ${needCount} 项补齐，每项只写值本身。`,
+              });
+              continue;
+            }
             answer = distilled;
             notes.push("最终轮没有落笔，已用已有材料抽取作答");
             break;
@@ -499,8 +806,23 @@ export class MinimalAgent {
         const planDraft = draft.trim().length > 0 && isPlanSentence(draft);
         const invalidDraft = isNonAnswer(draft);
         const hints = draft.trim().length > 0 && !planDraft
-          ? reviewAnswer({ answer: draft, question: cleanQuery, evidence, profile, coverageFirstTime: selfChecks === 0 })
+          ? reviewAnswer({
+            answer: draft,
+            question: cleanQuery,
+            evidence,
+            profile: { ...profile, visionReads: this.visionAccepted },
+            coverageFirstTime: selfChecks === 0,
+            diagnostics: this.fetchState(),
+          })
           : [];
+        // 同名误配（题目问「王武帝」，材料里只有「汉武帝/梁武帝」）：答案再漂亮也是别人的
+        const subjectHint = draft.trim().length > 0 ? checkSubjectGrounding(cleanQuery, draft, evidence) : null;
+        if (subjectHint !== null && !hints.includes(subjectHint)) hints.push(subjectHint);
+        // 多对象日期题：每个日期得和对应对象同框，别把同一批通知里挨着的另一条算进来
+        const bindingHint = draft.trim().length > 0
+          ? checkDateSubjectBinding({ answer: draft, evidence, subjects: plan.subjects })
+          : null;
+        if (bindingHint !== null && !hints.includes(bindingHint)) hints.push(bindingHint);
 
         // 作答前自检：证据没覆盖题目要求、或者答案不是结论时，把缺什么说清楚、
         // 把选择权交回模型，允许它继续检索/抓取，而不是逼它从现有材料里硬挑一个值。
@@ -529,11 +851,61 @@ export class MinimalAgent {
           continue;
         }
 
+        // 自检额度已经用完，答案却还是“材料里没有”：这不是“应该交卷”，而是“字段没核出来”。
+        // 只要还有预算，就带着已定位的线索再补一轮；补不到才交（交之前收口还会再压一次）。
+        if (
+          invalidDraft
+          && gapRecoveries < MAX_GAP_RECOVERY
+          && await this.tryGapRecovery({ answer: draft, question: cleanQuery, evidence, conversation, notes, deadline })
+        ) {
+          gapRecoveries += 1;
+          extraTurns += 2;
+          continue;
+        }
+
+        // 题目要中文写法、答案却只给了拉丁署名：同样不是“答了”，而是“中文字形没核出来”。
+        // 自检额度可能已经被顺序/出处这类提示用光（它们说的是真问题，但没给出取证路径），
+        // 所以这一类单独留一轮，让它带着机构名与题名去机构自己的报道里找中文字形。
+        const cnNameHint = chineseNameHints({ question: cleanQuery, answer: draft, evidence })[0] ?? null;
+        if (
+          cnNameHint !== null
+          && nameRecoveries < MAX_NAME_RECOVERY
+          && !this.finalOnly
+          && deadline - Date.now() > SELF_CHECK_MIN_REMAIN_MS
+        ) {
+          nameRecoveries += 1;
+          // 加 2 才换得来“一轮能调工具”的机会：finalTurn 的判定是 steps >= 上限
+          extraTurns += 2;
+          notes.push("答案只给了拉丁署名，已补一轮找中文字形");
+          conversation.push({ role: "assistant", content: draft });
+          conversation.push({
+            role: "user",
+            content: [CN_NAME_RECOVERY_INSTRUCTION, `- ${cnNameHint}`, "核到中文字形就按提问顺序用「；」重新落笔。"].join("\n"),
+          });
+          continue;
+        }
+
         answer = draft;
         break;
       }
 
       conversation.push(toolCallMessage(reply));
+
+      // 工具还没跑，留给收口的时间就已经不够了：这一轮的工具结果平台根本等不到，
+      // 硬跑只会复现“未收到工具结果 + 零分”。这里只补 tool 回执（保证消息成对），直接去落笔。
+      const leftAfterReply = deadline - Date.now();
+      if (leftAfterReply < finalReserve + 2_000) {
+        notes.push(`回复到达时仅剩 ${leftAfterReply}ms，本轮工具调用不执行，直接进入收口`);
+        for (const call of reply.toolCalls) {
+          conversation.push({
+            role: "tool",
+            tool_call_id: call.id,
+            content: "未执行：剩余时间不足以等待工具结果，平台会按超时丢弃本轮调用。",
+          });
+        }
+        forcedFinal = answer.trim().length === 0;
+        break;
+      }
 
       const executions = await Promise.all(
         reply.toolCalls.map((call) => this.execute(call, deadline, notes)),
@@ -548,14 +920,37 @@ export class MinimalAgent {
       }
       // 图表题：抓到的图片立刻读一次，读数作为补充材料回灌
       await this.absorbVision(executions, conversation, evidence, notes, deadline);
-    }
 
+      // 多主体题：模型容易把两个对象塞进同一条检索式，或只查其中一个就落笔。
+      // 只在“某个对象一次都没被单独查过”时补一句通用要求：不指定检索词、不替模型选来源。
+      if (!subjectNudged && plan.multiTarget && plan.subjects.length >= 2 && !this.toolsDisabled && !finalOnly) {
+        const uncovered = searchSubjectGap(plan.subjects, this.searchQueries);
+        if (uncovered.length > 0 && deadline - Date.now() > finalReserve + 8_000) {
+          subjectNudged = true;
+          notes.push(`多主体题：${uncovered.join("、")} 还没被单独检索过，已提示拆分查询`);
+          conversation.push({
+            role: "user",
+            content: `题目要求按对象逐项作答（${plan.subjects.join("、")}），其中「${uncovered.join("、")}」还没有被单独检索过。`
+              + "请为每个对象各发一条检索式（一条只放一个对象名 + 题目的限定条件），拿到各自出处后再合并作答，用「；」分隔。",
+          });
+        }
+      }
+      // 主页字段题：还没打开过平台主页时，补一条“昵称 → 主页入口 → 渲染”的路线提示（只发一次）。
+      // 走独立的消息而不是塞在工具结果里：检索被门禁拦下时工具结果会被替换，提示就跟着丢了。
+      if (!finalOnly && !this.toolsDisabled && deadline - Date.now() > finalReserve + 6_000) {
+        const profileHint = this.profileRouteNote();
+        if (profileHint.length > 0) {
+          notes.push("主页字段题：已提示“昵称 → 主页入口 → 渲染”路线");
+          conversation.push({ role: "user", content: profileHint });
+        }
+      }
+    }
     // ---- 兜底：整轮下来模型一次工具都没调（例如网关不支持 required）时，
     //      再明确要求它先检索一次，保证检索确实由模型发起、网关能记录到。 ----
     //      平台已经说了“时间到了”就不再补检索：那一轮的工具结果平台收不到，只会把答案挤掉。
     if (toolCalls === 0 && !finalOnly && deadline - Date.now() > finalReserve) {
       try {
-        const reply = await this.llm.chat(
+        const reply = await this.boundedChat(
           [
             ...conversation,
             { role: "user", content: "请先调用 web_search 检索与题目相关的网页，再依据检索结果作答。" },
@@ -565,7 +960,11 @@ export class MinimalAgent {
             toolChoice: "required",
             timeoutMs: Math.min(deadline - Date.now() - finalReserve, 25_000),
           },
+          deadline - finalReserve,
+          notes,
+          "强制检索轮",
         );
+        if (reply === null) throw new Error("强制检索轮未返回");
         this.trace?.assistant(reply.content ?? "");
         if (reply.toolCalls.length > 0) {
           notes.push("模型未主动调用工具，已强制要求检索一轮");
@@ -655,47 +1054,139 @@ export class MinimalAgent {
 
     const grounding = checkGrounding(current.length > 0 ? current : answer, input.question, input.evidence);
     const hints: string[] = [];
+    // 字段缺口：答案逐段都是“材料里没有”时，把“已定位到什么、还缺哪一项”放到收口提示的最前面。
+    // 收口这一轮已经没有检索机会了，所以这里只要求它从材料里把已有写法搬出来，
+    // 并明确禁止再用“未给出”结题——那等于把一个可核对的问题交成白卷。
+    const gap = gapHints({
+      question: input.question,
+      answer: cleaned.length > 0 ? cleaned : answer,
+      evidence: input.evidence,
+      diagnostics: this.fetchState(),
+    });
+    if (gap.length > 0) {
+      hints.push(
+        "注意：现在没有检索机会了，只能从已有材料里作答。材料里若出现过该对象的中文写法"
+        + "（机构新闻/教师主页那种“××以第一作者身份发表”的句式），就用那个写法；"
+        + "材料里确实只有英文署名时，写英文署名并注明缺少中文写法，不要整句只说“未给出”。",
+        ...gap,
+      );
+    }
+    // 顺序枚举题：收口时再确认一次“按提问顺序写”，两个值都对但顺序颠倒是直接判错
+    const orderHint = checkAnswerOrder(input.question, current.length > 0 ? current : answer, { firstTime: false });
+    if (orderHint !== null) hints.push(orderHint);
+    // 姓名类答案先要有出处：音译出来的名字看着像答案，判分却是错的
+    const nameHint = checkNameGrounding(input.question, current.length > 0 ? current : answer, input.evidence);
+    if (nameHint !== null) hints.push(nameHint);
+    // 同名误配：题目里的对象一次都没出现过，材料里却有一堆近名（收口时也不能放松）
+    const subjectHint = checkSubjectGrounding(input.question, current.length > 0 ? current : answer, input.evidence);
+    if (subjectHint !== null) hints.push(subjectHint);
+    // 多对象日期题：日期和对象得在同一段里对上（收口时再拦一次）
+    const bindingHint = checkDateSubjectBinding({
+      answer: current.length > 0 ? current : answer,
+      evidence: input.evidence,
+      subjects: planSubjects(input.question).subjects,
+    });
+    if (bindingHint !== null) hints.push(bindingHint);
+    // 题目要中文字形、手上只有拉丁署名：这一轮已经不能检索了，
+    // 只能从材料里搬中文写法；材料里确实没有时，也必须落在中文字形上（只交英文等于没答）。
+    if (chineseNameHints({ question: input.question, answer: current.length > 0 ? current : answer, evidence: input.evidence }).length > 0) {
+      hints.push(
+        "注意：现在没有检索机会了。材料里若出现过这个人的中文写法（机构新闻/教师主页那种“××以第一作者身份发表”的句式），"
+        + "就用材料里的写法；材料里确实只有英文署名时，按拼音还原出中文字形并在括号里保留英文署名（只作候选），"
+        + "不要只交英文署名。",
+      );
+    }
     if (grounding.checked && !grounding.grounded) {
       notes.push(`答案数值「${grounding.answerNumber}」在材料中无出处，已请模型自行核对`);
     }
     if (grounding.hint !== null) hints.push(`核对提示：${grounding.hint}`);
 
+    // 检索摘要里的完整日期：正文抓成空壳时，这是最后一级还没用上的字面证据。
+    // 只在模型准备交“无法确认”时摆出来，避免用摘要顶掉已经核对过的正文答案。
+    if (isNonAnswer(current.length > 0 ? current : answer)) {
+      const snippets = DATE_QUESTION.test(input.question) ? rankSnippetFacts(input.question, this.snippetEvidence, 4) : [];
+      if (snippets.length > 0) {
+        hints.push([
+          "“无法确认”之前还有一级证据没用：下面这些是检索结果的标题/摘要里出现的完整日期。",
+          "标题和摘要本身就是页面原文片段（次级证据）；只要其中某一条与题干的对象、地点对得上，就直接把那个日期写上，不要再交“无法确认”：",
+          renderSnippetFacts(snippets, 4),
+        ].join("\n"));
+        notes.push("答案仍是放弃措辞，已把检索摘要里的完整日期摆给模型");
+      }
+    }
+
     const remaining = deadline - Date.now();
+    /**
+     * 顺序枚举题的项数要求：答案必须“一项对一项”，少一项就是丢一整个小问的分。
+     * 收口这几步都要拿它当验收条件，不然“只答对一个”会被当成合格答案提交。
+     */
+    const needCount = requiredSubAnswers(input.question);
+    const segmentCount = answerItems;
+    const complete = (text: string): boolean => needCount === 0 || segmentCount(text) >= needCount;
+    /** 项数不够但值是对的答案：留到最后当兜底，别为了凑数把它扔掉。 */
+    let partialAnswer = "";
     // 预算再紧也要抢一次收口：宁可 3 秒内逼出一个短答案，也别交致歉文本
+    // 但收口这一轮同样要卡死截止：慢回复不能把最后这 800ms 也吃掉，否则平台侧什么都收不到
     if ((needTighten || hints.length > 0) && remaining > 2_500) {
       try {
-        const reply = await this.llm.chat(
+        const reply = await this.boundedChat(
           [...input.conversation, { role: "user", content: [FINALIZE_INSTRUCTION, ...hints].join("\n") }],
           { timeoutMs: Math.max(1_500, Math.min(remaining - 800, 20_000)) },
+          deadline - 800,
+          notes,
+          "收口调用",
         );
-        this.trace?.assistant(reply.content ?? "");
-        const terse = toTerseAnswer(reply.content);
-        const settled = normalizeGroupedAnswer(terse, input.question);
-        // 收口这一轮也可能又交计划句/标记，这种答复不能当最终答案
-        if (settled.length > 0 && !isNonAnswer(settled)) return settled;
-
-        // 判分只看字符串：写“不详/无法确定”等于交白卷，再逼一次候选值
-        if (deadline - Date.now() > 8_000) {
-          const rescue = await this.llm.chat(
-            [...input.conversation, { role: "user", content: CANDIDATE_INSTRUCTION }],
-            { timeoutMs: Math.max(1_500, Math.min(deadline - Date.now() - 800, 15_000)) },
-          );
-          this.trace?.assistant(rescue.content ?? "");
-          const candidate = normalizeGroupedAnswer(toTerseAnswer(rescue.content), input.question);
-          // 单字占位（“张；李”）不算答案：那种回答是硬凑的，交上去只会更难看
-          const usable = candidate.split(/[；;、,，\s]+/).filter((seg) => seg.trim().length > 0).every((seg) => seg.trim().length >= 2);
-          if (candidate.length > 0 && usable && !isNonAnswer(candidate)) {
-            notes.push("原答案只是放弃措辞，已改为最可能的候选值");
-            return candidate;
+        if (reply !== null) {
+          this.trace?.assistant(reply.content ?? "");
+          const terse = toTerseAnswer(reply.content);
+          const settled = normalizeGroupedAnswer(terse, input.question);
+          // 收口这一轮也可能又交计划句/标记，这种答复不能当最终答案
+          if (settled.length > 0 && !isNonAnswer(settled)) {
+            if (complete(settled)) return settled;
+            // 少答了小问：值先留着，继续逼它把剩下的补齐
+            partialAnswer = settled;
+            notes.push(`收口答案只给了 ${segmentCount(settled)} 项，题目要 ${needCount} 项，已要求补齐`);
           }
-        }
 
-        // 原答案为空时，宁可交这句短答案，也别交空字符串（但仍拒绝计划句/标记）
-        if (settled.length > 0 && !isNonAnswer(settled) && current.length === 0) return settled;
-        if (settled.length > 0) notes.push("收口回答仍是放弃措辞，保留原答案");
+          // 判分只看字符串：写“不详/无法确定”等于交白卷，再逼一次候选值
+          if (deadline - Date.now() > 8_000) {
+            const rescue = await this.boundedChat(
+              [...input.conversation, { role: "user", content: CANDIDATE_INSTRUCTION }],
+              { timeoutMs: Math.max(1_500, Math.min(deadline - Date.now() - 800, 15_000)) },
+              deadline - 800,
+              notes,
+              "候选值补救",
+            );
+            if (rescue !== null) {
+              this.trace?.assistant(rescue.content ?? "");
+              const candidate = normalizeGroupedAnswer(toTerseAnswer(rescue.content), input.question);
+              // 单字占位（“张；李”）不算答案：那种回答是硬凑的，交上去只会更难看
+              const usable = candidate.split(/[；;、,，\s]+/).filter((seg) => seg.trim().length > 0).every((seg) => seg.trim().length >= 2);
+              if (candidate.length > 0 && usable && !isNonAnswer(candidate)) {
+                if (complete(candidate)) {
+                  notes.push("原答案只是放弃措辞，已改为最可能的候选值");
+                  return candidate;
+                }
+                if (partialAnswer.length === 0) partialAnswer = candidate;
+              }
+            }
+          }
+
+          // 原答案为空时，宁可交这句短答案，也别交空字符串（但仍拒绝计划句/标记）
+          if (settled.length > 0 && !isNonAnswer(settled) && current.length === 0 && complete(settled)) return settled;
+          if (settled.length > 0 && !partialAnswer) notes.push("收口回答仍是放弃措辞，保留原答案");
+        }
       } catch (error) {
         notes.push(`短答案收口失败：${describe(error)}`);
       }
+    }
+    // 收口仍然只凑到一部分：交这部分的真实值，比交原答案的“未给出”更接近正确。
+    // 但原答案本来就答全了（这次收口只是被别的提示触发），就不能拿更少的项去顶替它。
+    if (partialAnswer.length > 0) {
+      if (!isNonAnswer(current) && complete(current)) return current;
+      const better = segmentCount(partialAnswer) >= Math.max(1, segmentCount(current)) ? partialAnswer : current;
+      notes.push("收口仍未能补齐所有小问，已提交已核对到的项");
+      return better;
     }
 
     // 兜底：模型最后交的还是计划句/标记/空串时，绝不原样交出去。
@@ -711,6 +1202,22 @@ export class MinimalAgent {
       if (rescued.length > 0 && !isNonAnswer(rescued)) {
         notes.push("最终答案仍是过程描述/标记，已改用模型此前说出的短答");
         return rescued;
+      }
+      // 正文抓成空壳、摘要里却有完整日期：这是唯一还能交出的可核对字面值
+      const fromSnippet = snippetDateAnswer(input.question, this.snippetEvidence);
+      if (fromSnippet.length > 0) {
+        notes.push("正文没抓到，已改用检索摘要里与题干对得上的完整日期");
+        return fromSnippet;
+      }
+      // 多对象日期题：正文里“对象 + 时间”绑得上的，按对象顺序拼出来
+      const boundDates = extractBoundDates({
+        question: input.question,
+        evidence: input.evidence,
+        subjects: planSubjects(input.question).subjects,
+      });
+      if (boundDates.length > 0) {
+        notes.push("模型没落笔，已按正文里“对象 + 时间”同框的日期逐项拼出答案");
+        return boundDates;
       }
       const distilled = await this.distillFromEvidence(input.question, input.evidence, deadline, notes);
       if (distilled.length > 0) {
@@ -743,7 +1250,7 @@ export class MinimalAgent {
     if (excerpt.trim().length === 0) return "";
 
     try {
-      const reply = await this.llm.chat(
+      const reply = await this.boundedChat(
         [
           { role: "system", content: DISTILL_INSTRUCTION },
           {
@@ -752,7 +1259,11 @@ export class MinimalAgent {
           },
         ],
         { timeoutMs: Math.max(1_500, Math.min(remaining - 800, 18_000)) },
+        deadline - 800,
+        notes,
+        "只读材料重答",
       );
+      if (reply === null) return "";
       this.trace?.assistant(reply.content ?? "");
       const settled = normalizeGroupedAnswer(toTerseAnswer(reply.content), question);
       if (settled.length > 0 && !isNonAnswer(settled)) return settled;
@@ -778,28 +1289,41 @@ export class MinimalAgent {
     notes: string[],
     deadline: number,
   ): Promise<void> {
-    if (!CHART_QUESTION.test(this.question)) return;
+    const isChart = CHART_QUESTION.test(this.question);
+    const isList = !isChart && LIST_QUESTION.test(this.question);
+    if (!isChart && !isList) return;
+    // 题目要求哪一期：榜单题基本都点名年月，读回来的图要和它对上
+    const askedMonths = monthOfText(this.question);
     for (const execution of executions) {
       if (execution.name !== "web_fetch" || execution.ok !== true) continue;
-      const candidates = execution.chartImages ?? [];
+      // 名单题优先读“正文配图”（榜单截图就嵌在正文里）；图表题照旧读全部候选图。
+      // 装饰图（会员标、订阅按钮、头像、占位图）一律不进候选：视觉调用单题只有 4 次，
+      // 实测这几次全喂给图标，读完 4 张就 “已达上限”，真正的截图一张没读。
+      const pool = (isList && execution.contentImages !== undefined && execution.contentImages.length > 0
+        ? execution.contentImages
+        : execution.chartImages ?? []).filter((url) => !DECOR_IMAGE.test(url));
+      const candidates = pool;
       if (candidates.length === 0) continue;
 
       // 先按“文件名/图注和题目是否对得上”排序，再看剩余预算决定读几张：
       // 单张按 18s 估，留 10s 给收口；读错图（视觉模型判定不相关）就换下一张
       const ranked = rankImagesByRelevance(candidates, this.question, execution.chartImageAlts);
+      const mode: "chart" | "list" = isList ? "list" : "chart";
       let accepted = 0;
       let tried = 0;
       let irrelevant = 0;
       for (const url of ranked) {
-        // 一页最多试 6 张：判错图很快（一两百字就回来了），但也要有个上限；
-        // 博客页常把“学习率曲线”和“准确率曲线”放成两张，只试 2 张很容易全错过
-        if (accepted >= 3 || tried >= 6) break;
+        // 一页最多试几张：判错图很快（一两百字就回来了），但也要有个上限；
+        // 博客页常把“学习率曲线”和“准确率曲线”放成两张，只试 2 张很容易全错过。
+        // 已经读到相关图就收敛（最多 3 张）；一张都没读到时多给几次机会——
+        // 长文章开头几张往往都是架构示意图，卡在 6 张会让后面的真图一张都读不到。
+        if (accepted >= 3 || tried >= (accepted === 0 ? 10 : 8)) break;
         if (visionCallsLeft() <= 0) {
           notes.push("视觉读数已达单次运行上限，剩余图片不再读取");
           return;
         }
         const budgetLeft = deadline - Date.now();
-        if (budgetLeft < 15_000) {
+        if (budgetLeft < 12_000) {
           notes.push("剩余预算不足，停止图片读数（改用正文/原始数据链接）");
           break;
         }
@@ -808,8 +1332,11 @@ export class MinimalAgent {
         tried += 1;
         const reading = await readChartImage(this.llm, url, this.question, {
           deadline,
-          // 读图不能吃掉收口时间：单张最多 10s，且必须给收口留够 8s
-          timeoutMs: Math.max(6_000, Math.min(10_000, budgetLeft - 8_000)),
+          mode,
+          // 读图不能吃掉收口时间：单张最多 9s，且必须给收口留够 7s
+          timeoutMs: Math.max(6_000, Math.min(9_000, budgetLeft - 7_000)),
+          // 图床多半挂着防盗链：Referer 要给“引用这张图的页面”，给图片自身 CDN 域名会被 403
+          referer: execution.url,
         });
         if (!reading.ok) {
           notes.push(`图片读数失败：${reading.error ?? "未知原因"}`);
@@ -818,9 +1345,41 @@ export class MinimalAgent {
         if (looksIrrelevant(reading.text)) {
           irrelevant += 1;
           notes.push(`视觉模型判定该图与题目无关，换下一张（${url.slice(-40)}）`);
+          // 判“不相关”不等于图上没信息：读图题的数据常常就写在图注/框里，
+          // 整条丢掉只会把模型逼去猜数字。这里把可见文字留作参考材料（明确不可当结论）。
+          const caption = visibleTextOf(reading.text);
+          if (caption.length >= 6) {
+            conversation.push({
+              role: "user",
+              content: [
+                "图注参考（视觉模型认为这张图不是题目所指的那张图，下面只是图上可见的文字，不能直接当结论）:",
+                `图片: ${url}`,
+                caption,
+              ].join("\n"),
+            });
+            evidence.push(`[图注] ${caption}`);
+          }
+          continue;
+        }
+        // 月榜每期长得几乎一样，只有月份不同：先核对图上标注的期次是不是题目那一期。
+        // 题面写了月份、图上也写了月份、两边对不上，说明读到的是别期名单——
+        // 这种情况“答案看着很像、期次是错的”，比答不出来更危险。
+        const shownMonths = monthOfText(reading.text);
+        if (askedMonths.length > 0 && shownMonths.length > 0
+          && !shownMonths.some((month) => askedMonths.includes(month))) {
+          notes.push(`图片标注的月份（${shownMonths.join("/")}）与题目要求的（${askedMonths.join("/")}）不是同一期，已跳过`);
+          conversation.push({
+            role: "user",
+            content: [
+              `这张图的期次与题目不符，不能当本期答案：图上写的是 ${shownMonths.join("/")} 月，题目问的是 ${askedMonths.join("/")} 月。`,
+              `图片: ${url}`,
+              "请继续找题目那一期的榜单：同一账号页往往能往前/往后翻，或把年月直接写进检索式再搜一次。",
+            ].join("\n"),
+          });
           continue;
         }
         accepted += 1;
+        this.visionAccepted += 1;
         notes.push(`已对页面图片做视觉读数（${url.slice(-60)}）`);
         conversation.push({
           role: "user",
@@ -832,6 +1391,12 @@ export class MinimalAgent {
           ].join("\n"),
         });
         evidence.push(reading.text);
+        // 数值题已经读到足够多的数字：不必再把这一页剩下十几张示意图扫一遍。
+        // 剩下的视觉额度留给模型自己用 read_chart 补读，比系统盲扫更划算。
+        if (isNumericQuestion(this.question) && distinctNumbers(reading.text) >= 4) {
+          notes.push("视觉读数已给出多组数值，停止继续扫同一页的图片");
+          break;
+        }
       }
       // 一页的图全被判成不相关：别让模型据此硬答，明确告诉它还有哪些没读、还能读数据文件
       if (accepted === 0 && tried > 0) {
@@ -919,15 +1484,52 @@ export class MinimalAgent {
     // 同一个 URL 只抓一次：登录墙/反爬页重试多少次都是同一个结果
     if (call.name === "web_fetch") {
       const url = String(args.url ?? "").trim();
-      const key = url.replace(/\/+$/, "");
+      const key = canonicalUrlKey(url);
       if (key.length > 0) {
+        // 主页地址里的账号 ID 被截断：模型常把检索结果里显示的“MS4wLjABAAAA…”复制成半截拼一个地址，
+        // 平台根本不认这种 ID，抓下去只会拿到空壳，把预算白烧一次。
+        const idMatch = /(?:share\/user\/|\/user\/)([A-Za-z0-9_-]{4,})(?:[/?#]|$)/.exec(url);
+        const id = idMatch?.[1] ?? "";
+        if (/^MS4wLjAB/.test(id) && id.length < 40) {
+          const text = "这条主页地址里的账号 ID 不完整（只有 "
+            + `${id.length} 个字符，完整 ID 一般 50 多个字符），是从检索结果里只复制了一半拼出来的。`
+            + "请改用检索结果里的原始链接（多半是分享短链，如 v.douyin.com/…），直接把整条链接交给 web_fetch；不要自己拼 ID。";
+          notes.push("主页 ID 不完整被拦下");
+          this.trace?.tool(call.name, args, text);
+          return { id: call.id, name: call.name, text, citations: [] };
+        }
         if (this.fetchedUrls.has(key)) {
-          const text = "这个链接本次已经抓取过（内容已在上文），不要重复抓取；请换一条候选链接，或直接基于已有材料作答。";
+          this.fetchBlocked += 1;
+          // 拦下来不能只说“换一条”：模型手上没有“哪条还没抓过”的信息时，
+          // 只会再发一次同款链接（实测连拦 5 次、一个正文页都没打开就交卷了）。
+          const fresh = this.candidateUrls.filter((item) => !this.fetchedUrls.has(canonicalUrlKey(item)));
+          const text = [
+            "这个链接本次已经抓取过（内容已在上文），不要重复抓取。",
+            fresh.length > 0
+              ? ["还没打开过的候选链接：", ...fresh.slice(0, 3).map((item, index) => `  ${index + 1}. ${item}`), "请用 web_fetch 打开其中一条，依据原文作答。"].join("\n")
+              : "请换一条候选链接，或直接基于已有材料作答。",
+          ].join("\n");
           notes.push("重复抓取被拦截");
           this.trace?.tool(call.name, args, text);
           return { id: call.id, name: call.name, text, citations: [] };
         }
+        // 同一个站点路径已经连续失败过几次：换 ID、换 ?page=2、换 ?hl= 都救不回来，
+        // 再放行就是把剩下的预算继续烧在同一个站点上
+        const signature = fetchSignature(url);
+        const failures = this.fetchFailSignatures.get(signature) ?? 0;
+        if (failures >= FETCH_FAIL_LIMIT) {
+          const text = `这条路径（${signature}）已经连续失败 ${failures} 次。`
+            + "换 URL 参数、换 ID、换语言版本都不会改变结果，不要再抓它。"
+            + "请换来源：用检索结果里的其他链接，或官方公告、新闻、百科、公众号转载；"
+            + "候选里确实都没有，就写“无法确认”，不要编造内容。";
+          notes.push("同路径连续失败已熔断");
+          this.fetchBlocked += 1;
+          this.trace?.tool(call.name, args, text);
+          return { id: call.id, name: call.name, text, citations: [] };
+        }
         this.fetchedUrls.add(key);
+        // 平台主页（/user/、share/user 这类地址）真的打开了：路线提示就不必再发
+        if (PROFILE_URL.test(url)) this.profileFetched = true;
       }
     }
 
@@ -946,30 +1548,45 @@ export class MinimalAgent {
       this.searchAttempts += 1;
       /**
        * 拦截这次检索：记一笔“被拦”并把理由回给模型。
-       * 连续被拦到上限就直接关掉工具通道——模型被拦之后会不停换措辞重试，一次 2~6s，
+       * 连续被拦到上限就关掉检索通道（抓取保留）——模型被拦之后会不停换措辞重试，一次 2~6s，
        * 几十秒过去一个页面都没读到（实测 ws-E696E1 就是这样烧掉 70s 的）。
        */
       const gate = (text: string, note: string) => {
         this.gateStreak += 1;
         notes.push(note);
         const closed = this.gateStreak >= GATE_STREAK_LIMIT;
-        if (closed) this.toolsDisabled = true;
+        // 只停检索，不停抓取：答案在正文里，关掉 web_fetch 等于逼模型拿摘要瞎猜
+        if (closed) this.searchDisabled = true;
         const body = closed
-          ? `${text}\n\n检索通道已关闭：连续被拦下 ${this.gateStreak} 次，继续换检索词也换不来新页面。现在不要再调用任何工具，立刻只输出最终答案（一个数值/日期/名称/短语，最多 30 字）。`
+          ? `${text}\n\n检索通道已关闭：连续被拦下 ${this.gateStreak} 次，再换检索词也换不来新页面了。但抓取仍然可用——请用 web_fetch 打开上文列出的候选链接（优先公告、财报、正文页），从正文里找答案；候选里确实都没有，就写“无法确认”，不要编一个数字凑数。`
           : text;
         this.trace?.tool(call.name, args, body);
         return { id: call.id, name: call.name, text: body, citations: [] };
       };
 
-      if (this.searchAttempts > MAX_SEARCH_ATTEMPTS) {
-        this.toolsDisabled = true;
-        const text = `检索尝试已达 ${MAX_SEARCH_ATTEMPTS} 次上限（含被拦下的尝试）。现在不要调用任何工具，立刻只输出最终答案。`;
+      // 已关闭后再提交检索词：直接顶回去，但不消耗次数、不影响抓取
+      if (this.searchDisabled) {
+        const text = "检索通道已关闭（本轮换词/尝试次数已到上限）。不要再提交检索词：用 web_fetch 打开上文列出的候选链接，或基于已读正文作答；确认不了就写“无法确认”，不要编造数值。";
+        notes.push("检索已关闭，再次检索被拦截");
         this.trace?.tool(call.name, args, text);
-        notes.push("检索尝试次数超限，强制落笔");
+        return { id: call.id, name: call.name, text, citations: [] };
+      }
+
+      if (this.searchAttempts > MAX_SEARCH_ATTEMPTS) {
+        this.searchDisabled = true;
+        const text = `检索尝试已达 ${MAX_SEARCH_ATTEMPTS} 次上限（含被拦下的尝试）。不要再提交检索词，改用 web_fetch 抓上文列出的候选链接，或基于已读正文作答；确认不了就写“无法确认”，不要猜一个数值。`;
+        this.trace?.tool(call.name, args, text);
+        notes.push("检索尝试次数超限，停止检索但保留抓取");
         return { id: call.id, name: call.name, text, citations: [] };
       }
 
       const query = String(args.query ?? "").trim();
+      /**
+       * 带 site: 的检索是“换索引源”，不是换措辞：它针对的是另一个站点，
+       * 命中集合天然不同。以前的“近义改写”和“只搜不抓”门禁会把它按死，
+       * 结果模型正要按“昵称 → 平台主页”这条路走时，正好搜不了 site: 查询。
+       */
+      const siteScoped = /\bsite:\s*[a-z0-9-]+/i.test(query);
       const key = query.replace(/[\s"'“”‘’「」『』《》()（），。、？！,.:：；;]/g, "").toLowerCase();
       if (key.length === 0) {
         const text = "检索式为空，请给出具体关键词。";
@@ -986,7 +1603,7 @@ export class MinimalAgent {
       // 前几轮就拦住，把省下的额度换成“直接抓这些链接”
       const grams = bigramsOf(query);
       const near = this.searchGrams.find((seen) => similarity(seen, grams) >= 0.7);
-      if (near !== undefined && this.searchCount >= 1 && this.candidateUrls.length > 0) {
+      if (near !== undefined && this.searchCount >= 1 && this.candidateUrls.length > 0 && !siteScoped) {
         return gate(
           [
             "这条检索式和前面那条问的是同一件事（只是换了措辞/引号），再搜一遍也不会多出新页面。",
@@ -999,7 +1616,8 @@ export class MinimalAgent {
       }
       // 只搜不抓是最常见的时间黑洞：换了两三个检索词，正文页一次都没打开，
       // 摘要里看着像答案，其实既不全也不准。这时先拦住检索，把候选链接摆到面前。
-      if (this.fetchAttempts === 0 && this.searchCount >= 2 && this.candidateUrls.length > 0) {
+      if (this.fetchAttempts === 0 && this.searchCount >= 2 && this.candidateUrls.length > 0
+        && !siteScoped && !this.allowOffSubjectSearch()) {
         return gate(
           [
             `你已经换了 ${this.searchCount} 个检索词，但还没有打开过任何一个正文页。答案在页面正文里，不在检索摘要里。`,
@@ -1036,7 +1654,8 @@ export class MinimalAgent {
       }
       // 换了词、后端也正常，但连续几次拿回来的都是同一批页面：问题不在检索词上，
       // 而在“没打开过任何一个候选链接”，直接把链接摆出来
-      if (this.fruitlessSearches >= FRUITLESS_SEARCH_LIMIT && this.candidateUrls.length > 0) {
+      if (this.fruitlessSearches >= FRUITLESS_SEARCH_LIMIT && this.candidateUrls.length > 0
+        && !siteScoped && !this.allowOffSubjectSearch()) {
         return gate(
           [
             "最近几次检索没有带来任何新页面（拿回的还是同一批链接），继续换检索词不会有新结果。",
@@ -1051,10 +1670,13 @@ export class MinimalAgent {
       this.searchSeen.add(key);
       this.searchGrams.push(grams);
       this.searchCount += 1;
+      // 记下实际发出去的检索式：多主体题据此判断哪个对象还没被单独查过
+      this.searchQueries.push(query);
     }
 
     const outcome = await this.invoke(tool, args, deadline, notes);
     if (outcome === null) {
+      if (call.name === "web_fetch") this.fetchFailed += 1;
       return { id: call.id, name: call.name, text: "工具执行失败，请换一种方式或直接基于已有材料作答。", citations: [], ok: false };
     }
 
@@ -1062,6 +1684,46 @@ export class MinimalAgent {
       ? `${outcome.text.slice(0, MAX_TOOL_RESULT_CHARS)}\n…（结果已截断）`
       : outcome.text;
     const meta = outcome.meta ?? {};
+    // 空壳页：正文只有一两百字、又没抽出列表条目时，它既不是正文页也不是列表页。
+    // 模型以前会顺着这种壳页的 list2/list3 一路翻下去，翻 10 页还是同一套壳。
+    // 这里直接把“这不是正文页”和“该抓哪几条详情页”说清楚。
+    const shellNote = call.name === "web_fetch" && meta.ok === true
+      ? this.shellPageNote(String(args.url ?? ""), Number(meta.chars ?? 0), Number(meta.items ?? 0))
+      : "";
+    // 反爬壳页：HTML 几十 KB、正文几百字（同一域名每个地址都返回同一份壳），两次就拉黑
+    const shellHostNote = call.name === "web_fetch" && meta.ok === true
+      ? this.noteShellHost(
+        String(args.url ?? ""),
+        Number(meta.chars ?? 0),
+        Number(meta.items ?? 0),
+        Number(meta.bytes ?? 0),
+      )
+      : "";
+    // 抓错对象：题目点名的人/账号没出现在这一页里，这页的字段就不能当答案
+    const subjectMismatchNote = call.name === "web_fetch" && meta.ok === true
+      ? this.subjectMismatchNote(outcome.text)
+      : "";
+    // 栏目页年份对不上：这一页全是 2026 年的条目，翻它的下一页也找不到 2017 年的通知
+    const yearNote = call.name === "web_fetch" && meta.ok === true
+      ? this.yearScopeNote(outcome.text)
+      : "";
+    // 栏目导航页：抓到一堆栏目标签、却几乎没有带日期的条目，说明这是站点首页/导航，
+    // 该走“栏目 + 尾页”而不是回去继续换检索词
+    const columnNote = call.name === "web_fetch" && meta.ok === true
+      ? this.columnEntryNote(Number(meta.items ?? 0), Number(meta.sections ?? 0))
+      : "";
+    // 检索结果整体跑偏：标题里连题干对象都没有，下一次要带 site: 再搜
+    const offSubjectNote = call.name === "web_search" && meta.usable !== false && this.candidatesOffSubject()
+      ? this.offSubjectNote()
+      : "";
+    // 主页字段题：还没打开过平台主页时，把“昵称 → 主页入口 → 渲染”这条路说清楚
+    const profileNote = call.name === "web_search" && meta.usable !== false
+      ? this.profileRouteNote()
+      : "";
+    const extraNotes = [shellNote, shellHostNote, subjectMismatchNote, columnNote, yearNote, offSubjectNote, profileNote]
+      .filter((item) => item.length > 0);
+    const finalText = extraNotes.length > 0 ? `${text}\n\n${extraNotes.join("\n\n")}` : text;
+
     const usable = meta.usable !== false;
     // 被风控/全后端失败的检索没有换来任何信息，不该占用检索额度
     if (call.name === "web_search" && !usable) {
@@ -1072,16 +1734,29 @@ export class MinimalAgent {
     if (call.name === "web_search") {
       this.searchBlockStreak = meta.allBackendsFailed === true ? this.searchBlockStreak + 1 : 0;
     }
+    // 抓取失败的按签名累计：同一类页面（/user/、/@频道/videos）再换 id 也进不去
+    if (call.name === "web_fetch") {
+      const signature = fetchSignature(String(args.url ?? ""));
+      if (meta.ok === true) {
+        this.fetchFailSignatures.delete(signature);
+      } else {
+        this.fetchFailSignatures.set(signature, (this.fetchFailSignatures.get(signature) ?? 0) + 1);
+        this.fetchFailed += 1;
+      }
+    }
     const chartImages = Array.isArray(meta.chartImages)
       ? (meta.chartImages as unknown[]).filter((item): item is string => typeof item === "string")
       : [];
     const chartImageAlts = Array.isArray(meta.chartImageAlts)
       ? (meta.chartImageAlts as unknown[]).filter((item): item is string => typeof item === "string")
       : [];
+    const contentImages = Array.isArray(meta.contentImages)
+      ? (meta.contentImages as unknown[]).filter((item): item is string => typeof item === "string")
+      : [];
     return {
       id: call.id,
       name: call.name,
-      text,
+      text: finalText,
       citations: outcome.citations ?? [],
       ok: meta.ok === true,
       items: Number(meta.items ?? 0),
@@ -1090,6 +1765,8 @@ export class MinimalAgent {
       allBackendsFailed: meta.allBackendsFailed === true,
       chartImages,
       chartImageAlts,
+      contentImages,
+      url: String(args.url ?? ""),
     };
   }
 
@@ -1103,8 +1780,16 @@ export class MinimalAgent {
     for (const citation of execution.citations) {
       const key = citation.url.replace(/#.*$/, "").replace(/\/+$/, "");
       if (!/^https?:/i.test(key) || key.length < 12) continue;
+      if (REDIRECT_SHELL.test(key)) continue;
+      // 摘要里的完整日期先存一份：正文抓成空壳时，这是最后一级可核对的字面值
+      for (const fact of snippetFactsOf({ title: citation.title, snippet: citation.snippet ?? "", url: key })) {
+        if (this.snippetEvidence.length >= 40) break;
+        if (this.snippetEvidence.some((item) => item.value === fact.value && item.url === key)) continue;
+        this.snippetEvidence.push(fact);
+      }
       if (this.candidateUrls.includes(key)) continue;
       this.candidateUrls.push(key);
+      this.candidateText.set(key, `${citation.title} ${citation.snippet ?? ""}`);
       added += 1;
       if (this.candidateUrls.length >= 24) break;
     }
@@ -1112,11 +1797,264 @@ export class MinimalAgent {
     this.fruitlessSearches = added === 0 ? this.fruitlessSearches + 1 : 0;
   }
 
+  /**
+   * 这批候选里有没有“题干对象”？都没有说明检索式跑偏了。
+   *
+   * 实测：问「方旭明 南邮 学术报告」，前 8 条是「金陵科技学院方旭明」「百度百科龙显忠」，
+   * 真正的学院通知页一条都没进榜。这种情况下再换一次检索词是有意义的，
+   * 不该被“先抓后搜”的节流一刀切掉。
+   */
+  private candidatesOffSubject(): boolean {
+    if (this.candidateText.size === 0) return false;
+    const plan = planSubjects(this.question);
+    const subjects = (plan.subjects.length > 0
+      ? plan.subjects
+      : keywordsOf(this.question).filter((word) => word.length >= 3))
+      .filter((word) => word.length >= 2)
+      .slice(0, 3);
+    if (subjects.length === 0) return false;
+    // 题干点名了机构时，光有同名的人不算“对上了”：要人 + 机构一起出现
+    const orgs = orgNamesFromQuestion(this.question).filter((name) => name.length >= 3).slice(0, 2);
+    const texts = [...this.candidateText.values()];
+    const hits = texts.some((text) => {
+      if (!subjects.some((subject) => text.includes(subject))) return false;
+      return orgs.every((org) => text.includes(org));
+    });
+    return !hits;
+  }
+
+  /** 跑偏了还能再搜一次：给足次数上限，别把预算全换成抓取。 */
+  private allowOffSubjectSearch(): boolean {
+    return this.searchCount < 4 && this.candidatesOffSubject();
+  }
+
+  /**
+   * 主页字段题的路线提示（每次运行只发一次）。
+   *
+   * 这个坑很典型：题目问“某人主页上标注的年龄/所在地”，模型去抓百科、新闻、汇总文章，
+   * 那些地方永远没有这两项；而平台主页匿名访问被反爬按住，必须走
+   * “按昵称定位主页入口（多半是分享短链）→ 渲染主页 → 读字段”这条路。
+   * 提示只讲路线和字段形态，不含任何具体账号信息。
+   */
+  private profileRouteNote(): string {
+    if (this.profileHintShown || this.profileFetched) return "";
+    if (!PROFILE_QUESTION.test(this.question)) return "";
+    const platform = PLATFORM_DOMAINS.find((item) => item.name.test(this.question));
+    if (platform === undefined) return "";
+    const names = quotedNames(this.question);
+    const nickname = names.length > 0 ? names[0] : "题干里的账号名";
+    this.profileHintShown = true;
+    const fieldShape = /douyin/.test(platform.host)
+      ? "「抖音号：xxxIP属地：某省」和紧跟着的「N岁」"
+      : "「昵称 / 简介 / 粉丝数」这类资料区字段";
+    return [
+      `主页字段题提醒：这类字段只写在 ${platform.host} 的账号主页上，百科词条、新闻稿、汇总文章里没有，别再让百科占篇幅。`,
+      "接下来按「昵称 → 主页入口 → 渲染」走：",
+      `① 检索 \`site:${platform.host} ${nickname}\`，或 \`${nickname} ${platform.host} 主页\`；`,
+      "② 结果里的主页入口常常是分享短链（如 v.douyin.com/xxxx）或 /user/<id>；直接把那条链接交给 web_fetch，短链会自动还原成主页并渲染；",
+      `③ 主页正文里属地与年龄的形态是 ${fieldShape}，就在粉丝数/抖音号那一行附近；`,
+      "④ 渲染结果里没有「N岁」就说明该账号没有公开年龄，如实写“未公开”，不要拿同名其他账号的年龄凑答案。",
+    ].join("\n");
+  }
+
+  /** 候选全部跑偏时，把“下次怎么搜”写清楚：site:域名 + 年份 + 关键词。 */
+  private offSubjectNote(): string {    let host = "";
+    for (const url of this.candidateUrls) {
+      try {
+        host = new URL(url).host;
+        break;
+      } catch {
+        continue;
+      }
+    }
+    const year = (/(20\d{2})\s*年/.exec(this.question) ?? /\b(20\d{2})\b/.exec(this.question))?.[1] ?? "";
+    return [
+      "检索提醒: 这批结果的标题/摘要里没有出现题干里的对象，说明检索式跑偏了（同名词条把真正的通知页挤掉了）。",
+      `下次换成 site:${host.length > 0 ? host : "目标站点域名"} ${year} 关键词 再搜一次；`,
+      `或直接抓该站 ${year.length > 0 ? `${year} 年的` : "历年的"}通知公告 / 学术报告栏目页。`,
+    ].join("");
+  }
+
+  /**
+   * 栏目导航页提示：整页是栏目标签、几乎没有带日期的条目时，这是站点首页/导航，
+   * 不是某一条通知。要往前几年翻旧通知，正确路线是“栏目 + 尾页”，不是继续换检索词。
+   *
+   * 实测（2017 年两场学术报告那道题）：检索后端一个通知页都召回不出来，
+   * 唯一能走通的是 首页 → 学术交流栏目 → 列表页的「尾页」（最老一页正好是 2017）→ 上一页 → 两篇正文。
+   * 判据只看“栏目标签多、日期条目少”这种结构特征，不认站点、不认题目。
+   */
+  private columnEntryNote(items: number, sections: number): string {
+    if (sections < 8 || items > 3) return "";
+    const year = (/20\d{2}/.exec(this.question) ?? [""])[0];
+    return [
+      `栏目导航提示: 这一页更像机构官网的栏目导航（${sections} 个栏目标签、只有 ${items} 条带日期的条目），不是某一条具体通知。`,
+      `要找${year.length > 0 ? ` ${year} 年` : "多年以前"}的旧通知/报告，路线是“栏目 → 尾页 → 往前一两页”，不用再换检索词：`,
+      "进与题干主题对得上的栏目（学术交流 / 学术报告 / 通知公告 这类），进去后先点「尾页/末页」——列表的最老一条在那一页；",
+      "尾页的年份区间覆盖题干年份，就沿「上一页」往前翻一两页定位条目；尾页仍比题干年份新，说明这个栏目不含目标，换下一个栏目。",
+    ].join("");
+  }
+
+  /**
+   * 栏目页年份范围核对：这一页列出的条目全在 2026 年，就不可能装着 2017 年的通知。
+   *
+   * 实测：模型在「学术科研」栏目上翻了 list.htm → list2 → list3 → list4 四页，
+   * 那个栏目总共 45 条、最老一条是 2025-07，压根没有 2017 的内容，四页全白翻。
+   * 判据只用「一整行只有一个日期」这种模板特征，不认站点、不认题目。
+   */
+  private yearScopeNote(text: string): string {
+    const asked = new Set<string>();
+    for (const match of this.question.matchAll(/(20\d{2})\s*年/g)) asked.add(match[1]);
+    if (asked.size === 0) return "";
+    const itemYears: number[] = [];
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      const hit = /^(20\d{2})-\d{2}-\d{2}$/.exec(trimmed);
+      if (hit !== null) itemYears.push(Number(hit[1]));
+    }
+    if (itemYears.length < 4) return "";
+    const low = Math.min(...itemYears);
+    const high = Math.max(...itemYears);
+    for (const year of asked) {
+      const value = Number(year);
+      if (value >= low && value <= high) return "";
+    }
+    return [
+      `栏目页年份提示: 本页列出的 ${itemYears.length} 条都在 ${low}–${high} 年，覆盖不到题目问的 ${[...asked].join("、")} 年。`,
+      "别在这个栏目的分页上继续往后翻：先确认这是不是「尾页/末页」（尾页是最老一页，它都够不到目标年份，说明该栏目根本没有那一条），",
+      "再改用「site:该站域名 + 年份 + 关键词」检索，或换到该站别的栏目/别的信息源。",
+    ].join("");
+  }
+
+
   /** 还没抓过的候选链接，按检索结果顺序给前几条。 */
   private candidateList(limit: number): string {
-    const fresh = this.candidateUrls.filter((url) => !this.fetchedUrls.has(url));
+    const fresh = this.candidateUrls.filter((url) => !this.fetchedUrls.has(canonicalUrlKey(url)));
     const list = (fresh.length > 0 ? fresh : this.candidateUrls).slice(0, limit);
     return list.map((url, index) => `  ${index + 1}. ${url}`).join("\n");
+  }
+
+  /**
+   * 反爬壳页的诊断与域名级拉黑。
+   *
+   * 判据是通用比例，不认站点：HTML 有几十 KB、抽出来的正文却只有几百字（<3%），
+   * 基本就是“所有地址都返回同一份壳”的 JS 渲染页/反爬页。
+   * 第一次只警告，同一域名第二次就判定抓不到，之后 web_fetch 直接跳过这个域名，
+   * 省下的是最贵的那部分时间——换 id、换路径、换 UA 一轮轮重试。
+   */
+  private noteShellHost(url: string, chars: number, items: number, bytes: number): string {
+    const host = hostOfUrl(url);
+    if (host.length === 0 || bytes <= 0) return "";
+    const ratio = chars / Math.max(1, bytes);
+    // 列表页天然“正文短、HTML 厚”：CMS 模板把样式和脚本全内联进 HTML，
+    // 152KB 的栏目页只抽出千余字——但那千余字就是 6 条带日期的真实通知。
+    // 所以只要抽到成规模的列表结构，就不按比例判壳；否则官方的通知栏目页会被整站拉黑。
+    const bigShell = bytes >= 20_000 && chars < 3_000 && ratio < 0.03 && items < 5;
+    const shortShell = chars < 400 && items < 5 && bytes < 20_000;
+    if (!bigShell && !shortShell) {
+      this.shellHostHits.delete(host);
+      return "";
+    }
+    const hit = this.shellHostHits.get(host) ?? { pages: 0, chars: 0, bytes: 0 };
+    hit.pages += 1;
+    hit.chars = chars;
+    hit.bytes = bytes;
+    this.shellHostHits.set(host, hit);
+    // 只有“大 HTML + 极少正文”这种壳才升级为拉黑：它才是每个地址都一样的反爬页
+    if (!bigShell) {
+      return `壳页警告: 这一页只抽出 ${chars} 字正文、${items} 条列表条目，不是能当证据的正文页。`;
+    }
+    if (hit.pages < 2) {
+      return `壳页警告: 这一页 HTML 有 ${Math.round(bytes / 1024)}KB，却只抽出 ${chars} 字正文`
+        + `（正文/HTML 只有 ${(ratio * 100).toFixed(1)}%）——拿到的是 JS 渲染壳或反爬页，不是真实内容。`
+        + "这种页每个地址返回的都一样；同一域名再出现一次，就会被判定为抓不到并直接跳过。";
+    }
+    const reason = `该域名已连续 ${hit.pages} 页都是反爬壳页（HTML 约 ${Math.round(bytes / 1024)}KB，正文只有 ${chars} 字左右）`;
+    this.deadHosts.set(host, reason);
+    return `反爬域名判定: ${reason}，从这个网络读不到内容。`
+      + "不要再换 id/路径/UA 重试这个域名——请换第三方来源，或直接基于已有材料作答。";
+  }
+
+  /**
+   * “抓错对象”检测。
+   *
+   * 题目点名了某个账号/人名（通常写在「」、“”、『』里），抓回来的页面正文里却连这个名字都没出现，
+   * 那就是抓到了同名或无关的页面。实测：问「马王堆堆花🌸」的主页字段，
+   * 抓回来的却是「酷酷kuku」「老董」——页面上的“IP属地：湖南34岁”被当成答案交了出去。
+   * 只比对“题面里被引号点名的那个名字”，不认站点、不认题目内容。
+   */
+  private subjectMismatchNote(text: string): string {
+    const names = quotedNames(this.question);
+    if (names.length === 0) return "";
+    const body = text.slice(0, 5_000);
+    if (names.some((name) => body.includes(name))) return "";
+    return `对象不符提示: 题目点名的是「${names.join("、")}」，这一页通篇没有出现这个名字——`
+      + "大概率抓到了同名/无关的页面，这一页里的年龄、地区、日期、名次都不能当答案。"
+      + "请回到检索结果，挑标题里就含这个名字的那一条再抓。";
+  }
+
+  /**
+   * 空壳页的诊断与替代路径。
+   *
+   * 站点把栏目页改成 JS 渲染以后，抓回来只有一两百字导航文案：
+   * 既读不到条目，也没有详情链接。这时真正能用的证据在检索结果里那些
+   * 路径更长的详情页（带年月日目录、文章编号、page.htm 之类）。
+   * 只按 URL 形状排序，不认站点、不认题目。
+   */
+  private shellPageNote(url: string, chars: number, items: number): string {
+    if (chars >= 600 || items >= 5) return "";
+    const fresh = this.candidateUrls
+      .filter((item) => !this.fetchedUrls.has(canonicalUrlKey(item)))
+      .map((item) => ({ url: item, score: detailPathScore(item) }))
+      .filter((item) => item.score > 0 && canonicalUrlKey(item.url) !== canonicalUrlKey(url))
+      .sort((left, right) => right.score - left.score)
+      .slice(0, 4)
+      .map((item) => `  ${item.url}`);
+    return [
+      `空壳页提示: 这一页只抽到 ${chars} 字正文、${items} 条列表条目——它是 JS 渲染壳/登录墙/栏目说明页，不是能当证据的正文页。`,
+      "不要在这一页的 list2/list3/?page= 分页上继续翻（那几页通常是同一套壳，换编号也读不到条目）。",
+      fresh.length > 0
+        ? ["改抓下面这些检索结果里路径更像详情页的链接（带年月日目录或文章编号的通常是正文页）：", ...fresh, "打开其中一条核对原文后再作答。"].join("\n")
+        : "请回到检索结果里挑路径更长的那条（带年月日目录、文章编号、page.htm 的通常是正文页），或换第三方汇总来源。",
+    ].join("\n");
+  }
+
+  /**
+   * 带硬截止的模型调用。
+   *
+   * 网关并不遵守请求里的 timeout（实测给了 3.4s 仍然拖了 7s+），一个慢回复就能把
+   * 平台预算吃穿：工具调用发出去了、结果还没回来，整轮先被平台掐掉，
+   * Trace 里就是“未收到工具结果”+ 零分。这里在“必须交给收口的时间点”直接放弃这一轮，
+   * 把剩下的时间留给落笔。
+   */
+  private async boundedChat(
+    conversation: readonly Record<string, unknown>[],
+    options: ChatOptions,
+    hardDeadline: number,
+    notes: string[],
+    label: string,
+  ): Promise<LlmReply | null> {
+    const budget = Math.floor(hardDeadline - Date.now());
+    if (budget < 1_200) {
+      notes.push(`${label}：剩余 ${budget}ms 不够一次模型调用，未发起请求`);
+      return null;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const guard = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), budget);
+    });
+    try {
+      const reply = await Promise.race([
+        this.llm.chat(conversation, { ...options, timeoutMs: Math.min(options.timeoutMs ?? budget, budget) }),
+        guard,
+      ]);
+      if (reply === null) {
+        notes.push(`${label}：模型调用超时（>${budget}ms），已放弃这一轮`);
+        return null;
+      }
+      return reply;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   private async invoke(
@@ -1131,6 +2069,34 @@ export class MinimalAgent {
     const timer = setTimeout(() => controller.abort(), budget);
     const ctx: ToolContext = { deadline, signal: controller.signal, log };
 
+    // 已判定为反爬/登录墙的域名：先给一次“换通道”的机会，救不回来才跳过
+    if (tool.name === "web_fetch") {
+      const host = hostOfUrl(String(args.url ?? ""));
+      const dead = this.deadHosts.get(host);
+      if (dead !== undefined) {
+        const remaining = deadline - Date.now();
+        // 拉黑判的是“直连读不到”，不是“换通道也读不到”：每个域名放行一次，
+        // 但剩余预算不够走过一次渲染抓取时就不再折腾，直接跳过。
+        if (!this.deadHostRetried.has(host) && remaining > DEAD_HOST_RETRY_RESERVE_MS) {
+          this.deadHostRetried.add(host);
+          this.deadHosts.delete(host);
+          this.shellHostHits.delete(host);
+          notes.push(`反爬域名 ${host} 放行一次（改走渲染/代理通道）`);
+          log(dim(`  web_fetch 解除拉黑试探 · ${host}`));
+        } else {
+          const text = [
+            `已跳过这一页：${dead}。`,
+            "这个域名下的所有地址都会返回同一份反爬壳/登录墙页，再换 id、换路径、换 UA 也读不到内容。",
+            "请换别的来源（第三方新闻、公众号转载、分享页、镜像站），或者就用现有材料作答，不要再抓这个域名。",
+          ].join("\n");
+          notes.push(`web_fetch 跳过反爬域名 ${host}`);
+          this.trace?.tool(tool.name, args, text);
+          log(dim(`  web_fetch 跳过（反爬域名）· ${host}`));
+          return { text, citations: [] };
+        }
+      }
+    }
+
     logTool(tool.name, JSON.stringify(args).slice(0, 140));
 
     try {
@@ -1138,6 +2104,16 @@ export class MinimalAgent {
       const cost = Date.now() - startedAt;
       log(dim(`  ${tool.name} 完成 · ${cost}ms · ${outcome.text.length} 字符`));
       this.trace?.tool(tool.name, args, outcome.text);
+      // 这一页明确是登录墙/匿名访问被拒：同一个域名别再逐个 URL 重来，
+      // 每次重试都要花掉一次渲染超时（实测两次就是 40 多秒，够把整题预算吃干净）。
+      if (tool.name === "web_fetch" && LOGIN_WALL_OUTCOME.test(outcome.text)) {
+        const host = hostOfUrl(String(args.url ?? ""));
+        if (host.length > 0) {
+          this.deadHosts.set(host, "该站点需要登录或拒绝匿名访问（渲染通道与代理通道都试过）");
+          // 已经试过一轮，不放行第二次
+          this.deadHostRetried.add(host);
+        }
+      }
       return outcome;
     } catch (error) {
       const message = describe(error);
@@ -1151,9 +2127,132 @@ export class MinimalAgent {
   }
 }
 
+/**
+ * 从“不相关”的读图回复里抠出图上可见文字那一段。
+ * 读图指令要求模型即使判不相关也抄一行 `… | 可见文字：…`，这里只取冒号之后的内容；
+ * 抠不到就返回空串，调用方据此跳过。
+ */
+function visibleTextOf(text: string): string {
+  const match = /可见文字\s*[:：]\s*([\s\S]+)$/.exec(text ?? "");
+  if (match === null) return "";
+  return match[1].replace(/\s+/g, " ").trim().slice(0, 600);
+}
+
 function mentionsImage(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
   return /image|vision|multimodal|image_url|unsupported content/i.test(text);
+}
+
+/**
+ * 数一条答案给了几项（按「；」切，排除带句读的叙述片段）。
+ *
+ * 顺序枚举题（“第一篇…另一篇…”）要一项对一项：少一项就是丢一整问的分，
+ * 所以“够不够项数”要和“值对不对”分开看。
+ */
+function answerItems(text: string): number {
+  return (text ?? "")
+    .split(/[；;]/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0 && !/[。，,]/.test(segment)).length;
+}
+
+/**
+ * 抓取 URL 的归一化键：协议、主机小写，路径去尾斜杠，query 丢掉“不换内容”的跟踪参数。
+ *
+ * 两个方向都要防：
+ *   ①模型发现被拦后给同一页加 ?utm_source=1 / ?x=2，看起来是新链接，其实是那一页；
+ *   ②反过来，参数本身就是页面的内容——接口类地址的区别全在 query 里
+ *     （OpenAlex 的 filter、Crossref 的 query.bibliographic、CNKI 的字段检索…）。
+ * 以前用的是“只保留十几个键”的白名单，②就被误伤了：filter 不同的新查询全被当成
+ * “这个链接本次已经抓取过”拦掉，一次运行连拦 5 次、一个正文页都没读进来。
+ * 所以改成黑名单：只丢跟踪参数，其余按名排序后原样保留。
+ */
+function canonicalUrlKey(raw: string): string {
+  const text = String(raw ?? "").trim();
+  if (text.length === 0) return "";
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return text.replace(/\/+$/, "").toLowerCase();
+  }
+  /** 真正“不换内容”的参数：广告归因、分享来源、会话与时间戳。其余一律算内容。 */
+  const TRACKING = /^(?:utm_.*|spm|scm|from|from_source|fromsource|share|share_source|sharesource|ref|ref_src|referrer|referer|source|channel|click|clickid|click_id|fbclid|gclid|yclid|msclkid|_ga|_gl|sessionid|session_id|sid|timestamp|ts|_t|cache|nocache|_hsenc|_hsmi)$/i;
+  const kept: string[] = [];
+  for (const [name, value] of parsed.searchParams) {
+    if (TRACKING.test(name)) continue;
+    kept.push(`${name}=${value.trim()}`);
+  }
+  kept.sort();
+  const path = parsed.pathname.replace(/\/+$/, "");
+  const query = kept.length > 0 ? `?${kept.join("&")}` : "";
+  return `${parsed.host.toLowerCase()}${path}${query}`;
+}
+
+/**
+ * 站点路径签名：主机 + 前两段路径（/user/xxx、/@频道/videos）。
+ * 同一个签名连续失败，说明整类页面都进不去，换一个 id 也白搭。
+ */
+/**
+ * 取 URL 的站点名（去掉开头的 www.），解析失败返回空串。
+ * 只用于“同一域名抓不到就别再抓”这类域名级判断，不看站点内容。
+ */
+function hostOfUrl(raw: string): string {
+  try {
+    return new URL(String(raw ?? "").trim()).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+/** 题面里被「」、“”、『』点名的名字（2–20 字），最多三个。 */
+function quotedNames(question: string): string[] {
+  const names: string[] = [];
+  const pattern = /「([^」]{2,20})」|“([^”]{2,20})”|『([^』]{2,20})』/g;
+  for (const match of String(question ?? "").matchAll(pattern)) {
+    const name = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (name.length >= 2 && !names.includes(name)) names.push(name);
+    if (names.length >= 3) break;
+  }
+  return names;
+}
+
+function fetchSignature(raw: string): string {
+  const text = String(raw ?? "").trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return text.toLowerCase();
+  }
+  const segments = parsed.pathname.split("/").filter((item) => item.length > 0).slice(0, 2);
+  return `${parsed.host.toLowerCase()}/${segments.join("/")}`;
+}
+
+/**
+ * 按 URL 形状判断“像不像正文页”。
+ *
+ * 只用通用形态特征：带年月日目录（/2017/0524/）、带长数字 ID、带文章编号前缀、
+ * 以 page.htm/art_xxx.html 这类单篇结尾；栏目分页（list.htm、list2.htm、index.htm）扣分。
+ * 不看域名、不看题目——任何站点都能用，也不会把某一站的写法吃进代码里。
+ */
+function detailPathScore(raw: string): number {
+  const text = String(raw ?? "").trim();
+  let path: string;
+  try {
+    path = new URL(text).pathname;
+  } catch {
+    return 0;
+  }
+  let score = 0;
+  if (/\/(?:19|20)\d{2}\//.test(path)) score += 2;
+  if (/\/\d{5,}/.test(path)) score += 2;
+  if (/\/(?:c\d+a\d+|article|news|content|detail|post|info)\//i.test(path)) score += 1;
+  if (/[a-z0-9_-]\.(?:html?|shtml|psp)$/i.test(path)) score += 1;
+  // 栏目页/分页/首页：模型最容易在这里顺着 list2、list3 一路翻空壳
+  if (/\/list\d*(?:\.[a-z]+)?$/i.test(path)) score -= 3;
+  if (/\/(?:index|default)(?:\.[a-z]+)?$/i.test(path)) score -= 3;
+  return score;
 }
 
 /**

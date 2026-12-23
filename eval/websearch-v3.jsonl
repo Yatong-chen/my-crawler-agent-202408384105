@@ -1,0 +1,15 @@
+{"id": "ws-5387D7", "question": "进入华南理工大学计算机科学与工程学院官方网站，统计该学院在 2024 年 8 月 1 日至 2024 年 9 月 30 日期间，共发布了多少条本科生通知？", "answer": "16", "note": "计数题：本科生通知条数，平台标准答案 16"}
+{"id": "ws-FE2B97", "question": "长安大学信息工程学院曾在《Expert Systems with Applications》期刊发表两篇论文，一篇研究海面目标检测，另一篇研究智能网联汽车动态协同换道。请分别找出这两篇论文的第一作者中文姓名。", "answer": "丁健刚；王振", "note": "海面目标检测→丁健刚；智能网联换道→王振"}
+{"id": "ws-53635F", "question": "2017 年，方旭明博士和盛胜利教授分别在南京邮电大学仙林校区计算机学科楼 327 会议室进行过学术报告。请查明两场报告各自实际举行的日期，注意区分通知发布日期和报告日期。", "answer": "2017-05-24；2017-06-30", "note": "顺序对应：方旭明 2017-05-24，盛胜利 2017-06-30"}
+{"id": "ws-5E1453", "question": "Anthropic 2026年12月发布的关于预训练数据与模型失调（misalignment）的博客里，“宽过滤（broad filter）”移除了多少比例的 token？", "answer": "3%", "note": "比例题，平台标准答案 3%"}
+{"id": "ws-010D1C", "question": "在 Dove's Guide 中找到英格兰 Arundel Castle 的 Chapel of Our Lady。2009 年，有人给这里的 1 至 3 号钟补录了钟架编号。请查出这次更新的日期，并原样抄录该行的 Source 字段。再查 2023 年安装的两座钟架：哪两口钟共用一座？这座钟架的 Layout 代码是什么？", "answer": "2009-09-05；1号；3号；2.X1", "note": "Source 字段原文待补（平台截图未显示，判分暂不含该子项）；上次 Agent 答 2023；a2、a3；F1"}
+{"id": "ws-9B2E5D", "question": "知乎大 V「法途萤光」获赞最高的回答涉及什么领域？", "answer": "法律法规", "note": "知乎，易遇登录墙/动态渲染"}
+{"id": "ws-F7E369", "question": "微博博主「BILE比乐宠食」公布的2026年9月粉丝互动榜中，排名第一的粉丝昵称是什么？", "answer": "来偷浮生的半日闲", "note": "微博图片榜单，需读图中文字"}
+{"id": "ws-E696E1", "question": "请问抖音博主「密子君」个人主页公开标注的年龄和所在地分别是什么？", "answer": "29岁；成都", "note": "平台标准答案：29岁，四川省成都市"}
+{"id": "yt-ngctaiwan", "question": "YouTube 频道 @NGCTaiwan 的「视频」页中，播放量最高的视频涉及什么领域？", "answer": "军事训练", "note": "YouTube 频道视频页排序"}
+{"id": "tf-attention", "question": "Jay Alammar 的《The Illustrated Transformer》博客中使用 Thinking and Machines 演示了自注意力计算。请问示意图中第一个查询向量与两个键向量的原始点积分数、缩放后的分数以及最终 Softmax 权重分别是多少？", "answer": "112,96；14,12；0.88,0.12", "note": "三组二元组，顺序：原始点积 / 缩放后 / Softmax 权重"}
+{"id": "ws-3E8731", "question": "知乎大 V「王武帝」获赞最高的回答涉及什么领域？", "answer": "零售业管理", "note": "知乎，易遇登录墙/动态渲染"}
+{"id": "ws-C28A15", "question": "微博博主「王者世界包打听」公布的2026年11月粉丝互动榜中，排名第一的粉丝昵称是什么？", "answer": "来自宇宙的锦鲤", "note": "微博图片榜单，需读图中文字"}
+{"id": "dy-mawangdui", "question": "请问抖音博主「马王堆堆花🌸」个人主页公开标注的年龄和所在地分别是什么？", "answer": "23岁；长沙", "note": "平台标准答案：23岁，长沙"}
+{"id": "yt-ourisland", "question": "YouTube 频道 @ourislandTAIWAN 的「视频」页中，播放量最高的视频涉及什么领域？", "answer": "可持续渔业", "note": "YouTube 频道视频页排序"}
+{"id": "fastai-adamw", "question": "fast.ai 的《AdamW and Super-convergence is now the fastest way to train neural nets》博客中介绍了 AdamW 的实验结果。请问比较 L2 regularization 和 weight decay 准确率的折线图中，前 10 个 epoch 内橙色 L2 曲线高于蓝色 wd 曲线的是哪几个 epoch？只比较整数 epoch 对应的数据点。", "answer": "2；6", "note": "折线图读数，平台标准答案 2, 6"}

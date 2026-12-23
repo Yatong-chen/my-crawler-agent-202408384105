@@ -64,6 +64,8 @@ interface FirecrawlState {
   dayCalls: number;
   /** 熔断截止时间戳；0 表示未熔断。 */
   blockedUntil: number;
+  /** 带 key 的额度耗尽后，降级到无 key 免费层的截止时间戳；0 表示不降级。 */
+  anonUntil: number;
   cache: Record<string, CacheEntry>;
 }
 
@@ -78,7 +80,7 @@ function today(): string {
 }
 
 function emptyState(): FirecrawlState {
-  return { date: today(), dayCalls: 0, blockedUntil: 0, cache: {} };
+  return { date: today(), dayCalls: 0, blockedUntil: 0, anonUntil: 0, cache: {} };
 }
 
 function loadState(): FirecrawlState {
@@ -90,6 +92,7 @@ function loadState(): FirecrawlState {
       date: typeof parsed.date === "string" ? parsed.date : today(),
       dayCalls: typeof parsed.dayCalls === "number" ? parsed.dayCalls : 0,
       blockedUntil: typeof parsed.blockedUntil === "number" ? parsed.blockedUntil : 0,
+      anonUntil: typeof parsed.anonUntil === "number" ? parsed.anonUntil : 0,
       cache: parsed.cache !== undefined && parsed.cache !== null && typeof parsed.cache === "object"
         ? parsed.cache as Record<string, CacheEntry>
         : {},
@@ -100,6 +103,7 @@ function loadState(): FirecrawlState {
   if (state.date !== today()) {
     state.date = today();
     state.dayCalls = 0;
+    // 跨天只清调用计数；匿名降级是服务端额度决定的，按自己的 TTL 到期
   }
   return state;
 }
@@ -180,6 +184,7 @@ export function firecrawlSummary(): string {
   const day = s.dayLimit > 0 ? `${s.dayCalls}/${s.dayLimit}` : `${s.dayCalls}`;
   return [
     `firecrawl ${s.mode}`,
+    isAnonymousMode() ? "无 key 免费层" : "",
     `调用 ${s.calls} 次(搜${s.search}/抓${s.scrape})`,
     `缓存命中 ${s.cacheHits}`,
     `失败 ${s.failures}`,
@@ -197,6 +202,41 @@ function trip(reason: string): void {
   console.warn(`[firecrawl] 熔断 ${Math.round(Math.max(cooldown, 60_000) / 60_000)} 分钟：${reason}`);
 }
 
+/**
+ * 额度耗尽时是否允许降级到无 key 免费层。
+ *
+ * 带 key 的套餐额度是**月度**周期（不是每天重置），额度一满，整条通道会被熔断挡住，
+ * 但同一个接口去掉 Authorization 头仍然可用（只有速率限制）。所以默认降级，
+ * 用 FIRECRAWL_KEYLESS_FALLBACK=0 可以关掉。
+ */
+function keylessFallbackEnabled(): boolean {
+  return process.env.FIRECRAWL_KEYLESS_FALLBACK?.trim() !== "0";
+}
+
+/** 现在是不是在走无 key 免费层。 */
+function isAnonymousMode(): boolean {
+  const current = loadState();
+  return current.anonUntil > Date.now() && keylessFallbackEnabled();
+}
+
+/** 带 key 的额度用尽：切到无 key 免费层，而不是把整条通道停摆。 */
+function switchToAnonymous(reason: string): void {
+  const current = loadState();
+  const ttlMinutes = Math.max(intEnv("FIRECRAWL_ANON_TTL_MIN", 120), 10);
+  current.anonUntil = Date.now() + ttlMinutes * 60_000;
+  // 降级后原熔断就没必要留着了，否则 guard 会继续挡住请求
+  current.blockedUntil = 0;
+  saveState();
+  console.warn(`[firecrawl] 带 key 通道不可用（${reason}），已切到无 key 免费层，约 ${ttlMinutes} 分钟后复查`);
+}
+
+/** 这次请求该用哪个 Authorization：匿名模式返回 null。 */
+function extraHeaders(): Record<string, string> {
+  if (isAnonymousMode()) return {};
+  const apiKey = firecrawlKey();
+  return apiKey === null ? {} : { "Authorization": `Bearer ${apiKey}` };
+}
+
 /** 判断这次能不能发请求；返回 null 表示可以，否则返回不可用原因。 */
 function guard(kind: "search" | "scrape"): string | null {
   if (!hasFirecrawl()) return "未配置 FIRECRAWL_API_KEY";
@@ -204,7 +244,8 @@ function guard(kind: "search" | "scrape"): string | null {
   if (mode === "off") return "Firecrawl 已关闭（FIRECRAWL_SEARCH_MODE=off）";
 
   const current = loadState();
-  if (current.blockedUntil > Date.now()) {
+  // 熔断期内只有“已降级到无 key 免费层”才放行：那条路不吃套餐额度
+  if (current.blockedUntil > Date.now() && !isAnonymousMode()) {
     const minutes = Math.ceil((current.blockedUntil - Date.now()) / 60_000);
     return `Firecrawl 处于熔断状态（约 ${minutes} 分钟后解除）`;
   }
@@ -228,6 +269,20 @@ function guard(kind: "search" | "scrape"): string | null {
 /** HTTP 状态是否意味着“别再试了”。 */
 function isFatalStatus(status: number): boolean {
   return status === 401 || status === 402 || status === 403 || status === 429;
+}
+
+/**
+ * 致命状态的处理：
+ *   - 402/401/403（额度耗尽、key 失效）→ 降级到无 key 免费层，不整条停摆；
+ *   - 429（限流）→ 无 key 层也会限流，仍按熔断处理；
+ *   - 已经身在匿名模式还失败 → 说明免费层也不可用，只能熔断。
+ */
+function handleFatal(status: number, reason: string): void {
+  if (status !== 429 && !isAnonymousMode() && keylessFallbackEnabled()) {
+    switchToAnonymous(`${status === 402 ? "额度耗尽" : `HTTP ${status}`}：${reason.replace(/\s+/g, " ").slice(0, 120)}`);
+    return;
+  }
+  trip(reason);
 }
 
 // ------------------------------------------------------------------ 缓存
@@ -281,9 +336,23 @@ export interface ScrapeResult {
 }
 
 /** 抓一个页面，返回清洗后的 Markdown。失败返回 ok=false，不抛异常。 */
-export async function firecrawlScrape(url: string, timeoutMs = 15_000): Promise<ScrapeResult> {
+export async function firecrawlScrape(
+  url: string,
+  timeoutMs = 15_000,
+  options: {
+    readonly waitForMs?: number;
+    readonly ignoreCache?: boolean;
+    readonly minimalBody?: boolean;
+    /** 返回正文的最大字符数；列表页要整页条目，默认值会把后面的条目截掉。 */
+    readonly maxChars?: number;
+    /** 是否写入本地缓存；超大正文（列表页全量）默认不缓存，避免状态文件膨胀。 */
+    readonly cacheable?: boolean;
+    /** 失败后的额外重试次数（只对“换一次就可能好”的失败生效），默认 1。 */
+    readonly retries?: number;
+  } = {},
+): Promise<ScrapeResult> {
   const key = `scrape:${urlKey(url)}`;
-  const cached = cacheGet(key);
+  const cached = options.ignoreCache === true ? null : cacheGet(key);
   if (cached !== null) {
     try {
       const parsed = JSON.parse(cached) as ScrapeResult;
@@ -303,66 +372,117 @@ export async function firecrawlScrape(url: string, timeoutMs = 15_000): Promise<
     return { ok: false, markdown: "", title: "", publishedAt: null, error: "未配置 FIRECRAWL_API_KEY" };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(SCRAPE_ENDPOINT, {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Authorization": `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        url,
-        formats: ["markdown"],
-        onlyMainContent: true,
-        // 让对端自己控制渲染等待，避免我们等太久
-        timeout: Math.max(5_000, timeoutMs - 2_000),
-      }),
-    });
+  // 无 key 免费层本来就慢且不稳，再重试只是把预算再烧一遍（实测一次登录墙抓取能被重试拖到 21 秒）
+  const maxAttempts = isAnonymousMode() ? 1 : 1 + Math.max(0, Math.trunc(options.retries ?? 1));
+  let last: ScrapeResult = { ok: false, markdown: "", title: "", publishedAt: null, error: "Firecrawl 未返回结果" };
 
-    const payload = (await response.json().catch(() => null)) as
-      | {
-        success?: boolean;
-        error?: string;
-        data?: {
-          markdown?: string;
-          metadata?: { title?: string; publishedTime?: string; statusCode?: number };
-        };
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    // 重试是真的再发一次请求，额度按真实请求记账，不虚报也不漏记
+    if (attempt > 0) {
+      counters.calls += 1;
+      counters.scrape += 1;
+      await pause(300 * attempt);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(SCRAPE_ENDPOINT, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          ...extraHeaders(),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          url,
+          formats: ["markdown"],
+          onlyMainContent: true,
+          // 让对端自己控制渲染等待，避免我们等太久。
+          // minimalBody 时不传 timeout：列表页要和“普通抓取”共用同一份渲染缓存，
+          // 参数一改缓存键就变，反而拿到更浅的半截结果。
+          ...(options.minimalBody === true ? {} : { timeout: Math.max(5_000, timeoutMs - 2_000) }),
+          // 列表页/懒加载页要等 JS 把条目挂上去，否则拿到的只是页面骨架
+          ...(options.waitForMs !== undefined && options.waitForMs > 0 ? { waitFor: options.waitForMs } : {}),
+        }),
+      });
+
+      const payload = (await response.json().catch(() => null)) as
+        | {
+          success?: boolean;
+          error?: string;
+          data?: {
+            markdown?: string;
+            metadata?: { title?: string; publishedTime?: string; statusCode?: number };
+          };
+        }
+        | null;
+
+      if (!response.ok || payload === null || payload.success === false) {
+        const reason = payload?.error ?? `HTTP ${response.status}`;
+        counters.failures += 1;
+        if (isFatalStatus(response.status)) handleFatal(response.status, reason);
+        last = { ok: false, markdown: "", title: "", publishedAt: null, error: reason };
+        // 5xx/408 是对端临时不可用，重试一次常常就好；4xx 与熔断类状态重试也是白搭
+        if (attempt + 1 < maxAttempts && retryableStatus(response.status)) continue;
+        return last;
       }
-      | null;
 
-    if (!response.ok || payload === null || payload.success === false) {
-      const reason = payload?.error ?? `HTTP ${response.status}`;
+      const markdown = (payload.data?.markdown ?? "").trim();
+      if (markdown.length === 0) {
+        counters.failures += 1;
+        last = { ok: false, markdown: "", title: "", publishedAt: null, error: "Firecrawl 返回空正文" };
+        // 空正文多半是渲染还没把内容挂上，隔一下再要一次
+        if (attempt + 1 < maxAttempts) continue;
+        return last;
+      }
+
+      const keep = Math.max(MAX_CACHED_CHARS, Math.trunc(options.maxChars ?? MAX_CACHED_CHARS));
+      const result: ScrapeResult = {
+        ok: true,
+        markdown: markdown.slice(0, keep),
+        title: payload.data?.metadata?.title ?? "",
+        publishedAt: payload.data?.metadata?.publishedTime?.slice(0, 10) ?? null,
+      };
+      if (options.cacheable !== false) cacheSet(key, result);
+      return result;
+    } catch (error) {
       counters.failures += 1;
-      if (isFatalStatus(response.status)) trip(reason);
-      return { ok: false, markdown: "", title: "", publishedAt: null, error: reason };
+      const reason = error instanceof Error
+        ? (error.name === "AbortError" ? "Firecrawl 超时" : error.message)
+        : String(error);
+      last = { ok: false, markdown: "", title: "", publishedAt: null, error: reason };
+      // 超时不重试：时间已经花掉一整段，再试一次等于把预算翻倍烧掉
+      if (attempt + 1 < maxAttempts && retryableFailure(error)) continue;
+      return last;
+    } finally {
+      clearTimeout(timer);
     }
-
-    const markdown = (payload.data?.markdown ?? "").trim();
-    if (markdown.length === 0) {
-      counters.failures += 1;
-      return { ok: false, markdown: "", title: "", publishedAt: null, error: "Firecrawl 返回空正文" };
-    }
-
-    const result: ScrapeResult = {
-      ok: true,
-      markdown: markdown.slice(0, MAX_CACHED_CHARS),
-      title: payload.data?.metadata?.title ?? "",
-      publishedAt: payload.data?.metadata?.publishedTime?.slice(0, 10) ?? null,
-    };
-    cacheSet(key, result);
-    return result;
-  } catch (error) {
-    counters.failures += 1;
-    const reason = error instanceof Error
-      ? (error.name === "AbortError" ? "Firecrawl 超时" : error.message)
-      : String(error);
-    return { ok: false, markdown: "", title: "", publishedAt: null, error: reason };
-  } finally {
-    clearTimeout(timer);
   }
+
+  return last;
+}
+
+/** 5xx / 408 属于“对端临时不行”，换一次就可能好；4xx 重试没有意义。 */
+function retryableStatus(status: number): boolean {
+  return status === 408 || status >= 500;
+}
+
+/**
+ * 只有“连接层面的抖动”才值得重试：连接重置、连接超时、DNS 抖动。
+ * 请求超时（AbortError）不算——那一段预算已经花掉了。
+ */
+function retryableFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "AbortError") return false;
+  const code = (error as NodeJS.ErrnoException).code ?? "";
+  if (/ECONNRESET|ECONNREFUSED|EPIPE|ENETUNREACH|EAI_AGAIN|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|ETIMEDOUT/i.test(code)) {
+    return true;
+  }
+  return /fetch failed|socket|network|terminated|other side closed/i.test(error.message);
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ------------------------------------------------------------------ 搜索
@@ -417,7 +537,7 @@ export async function firecrawlSearch(
       method: "POST",
       signal: controller.signal,
       headers: {
-        "Authorization": `Bearer ${apiKey}`,
+        ...extraHeaders(),
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ query, limit, lang: "zh" }),
@@ -435,7 +555,7 @@ export async function firecrawlSearch(
 
     if (!response.ok || payload === null) {
       counters.failures += 1;
-      if (isFatalStatus(response.status)) trip(`HTTP ${response.status}`);
+      if (isFatalStatus(response.status)) handleFatal(response.status, `HTTP ${response.status}`);
       return { ok: false, hits: [], error: `HTTP ${response.status}` };
     }
 

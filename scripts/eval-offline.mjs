@@ -75,6 +75,11 @@ function normalize(text) {
   value = value.replace(/（/g, "(").replace(/）/g, ")").replace(/，/g, ",").replace(/；/g, ";");
   value = value.replace(/[。！？、]/g, " ");
   value = value.replace(/[“”"']/g, "");
+  // 日期统一成 YYYY-MM-DD：2009年9月5日 / 2009/9/5 / 2009.9.5 都等价于 2009-09-05
+  value = value.replace(
+    /(\d{4})\s*[年\/.]\s*(\d{1,2})\s*[月\/.]\s*(\d{1,2})\s*日?/g,
+    (_, y, mo, d) => `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`,
+  );
   value = value.replace(/^\s*(约|大约|约为|大概是)\s*/, "");
   value = value.replace(/(大约|约|左右|上下|余)/g, "");
   value = value.replace(/\s+/g, "");
@@ -138,8 +143,11 @@ function judge(gold, answer) {
   if (a.length === 0) return { matched: false, reason: "答案为空" };
 
   // 1) 纯数值题：允许相对误差 0.5%（四舍五入/单位换算的常见差异）
+  // 多小问不用这条：像「29岁；成都」这种短答案会被误判成纯数值，只剩年龄在比
+  const parts = splitParts(gold);
   const goldNumbers = numbersIn(g);
-  const goldIsNumeric = goldNumbers.length === 1 && g.replace(/[^\d.,-]/g, "").length >= g.length - 4;
+  const goldIsNumeric =
+    parts.length === 0 && goldNumbers.length === 1 && g.replace(/[^\d.,-]/g, "").length >= g.length - 4;
   if (goldIsNumeric) {
     const target = goldNumbers[0].value;
     const candidates = numbersIn(a);
@@ -154,7 +162,6 @@ function judge(gold, answer) {
   }
 
   // 2) 多小问：每一段都要在答案里出现（顺序不限）
-  const parts = splitParts(gold);
   if (parts.length > 0) {
     const missing = parts.filter((part) => !containsPart(a, part));
     if (missing.length === 0) return { matched: true, reason: `多小问全部命中（${parts.length} 段）` };
@@ -171,7 +178,11 @@ function judge(gold, answer) {
 }
 
 // ---------- 跑一题 ----------
-function runOne(question, budgetMs) {
+/**
+ * 跑一题。每跑完把工作目录下的 agent_trace.jsonl 拷到 eval/traces/，
+ * 否则下一题会把同一个文件覆盖掉，报告里的 trace 路径全都指向最后一题。
+ */
+function runOne(question, budgetMs, tag) {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const env = { ...process.env, ...loadEnv(), AGENT_BUDGET_MS: String(budgetMs) };
@@ -211,6 +222,21 @@ function runOne(question, budgetMs) {
         } catch (error) {
           parseError = `hb_result 不是合法 JSON：${error.message}`;
         }
+      }
+      // 归档本题 trace：agent_trace.jsonl 是固定文件名，不拷走就会被下一题覆盖
+      try {
+        const live = path.join(ROOT, "agent_trace.jsonl");
+        if (fs.existsSync(live)) {
+          const dir = path.join(ROOT, "eval", "traces");
+          fs.mkdirSync(dir, { recursive: true });
+          const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
+          const safeTag = String(tag ?? "run").replace(/[^\w.-]/g, "_");
+          const dest = path.join(dir, `${safeTag}-${stamp}.jsonl`);
+          fs.copyFileSync(live, dest);
+          trace = dest;
+        }
+      } catch {
+        // 归档失败不影响判分，报告里保留 dsh 自己给的 trace 路径
       }
       resolve({ answer, trace, elapsedMs, exitCode: code, parseError, stderrTail: stderr.slice(-1500) });
     });
@@ -274,7 +300,7 @@ for (const item of selected) {
     const id = String(item.id ?? `#${item.index}`);
     const goldText = String(item.answer ?? "").trim();
     process.stdout.write(`[${id}${args.repeat > 1 ? ` r${round}` : ""}] `);
-    const run = await runOne(item.question, args.budget);
+    const run = await runOne(item.question, args.budget, `${id}-r${round}`);
     if (goldText.length === 0) {
       // 没给标准答案就只回显，不判分（--ask 不带 --gold 时走这里）
       records.push({

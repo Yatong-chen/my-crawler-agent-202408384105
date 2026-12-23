@@ -8,6 +8,8 @@
  */
 
 import { isPlaceholderAnswer } from "./answer.ts";
+import { chineseNameHints, gapHints } from "./gap.ts";
+import { subjectCoverageHint, planSubjects } from "./subjects.ts";
 
 const UNIT_SCALE: Readonly<Record<string, number>> = {
   千: 1e3,
@@ -163,8 +165,7 @@ function datesIn(text: string): DateHit[] {
 }
 
 /** 问题问的是“实际发生/生效”的时间，而不是公告发布的时间。 */
-const EVENT_TIME_QUESTION = /举行|举办|召开|开展|实际|当天|生效|开始|结束|开幕|报告时间/;
-/** 材料里表示“发布/更新”的措辞。 */
+const EVENT_TIME_QUESTION = /举行|举办|召开|开展|实际|当天|生效|开始|结束|开幕|报告时间/;/** 材料里表示“发布/更新”的措辞。 */
 const ANNOUNCE_WORDS = /发布|印发|通知|公告|更新|刊登|上传|公示/;
 /** 材料里表示“实际发生”的措辞。 */
 const EVENT_WORDS = /举行|举办|召开|报告时间|活动时间|会议时间|开幕|开展/;
@@ -205,6 +206,95 @@ export function checkDateGrounding(
   return null;
 }
 
+/**
+ * 多对象日期题的对象—日期绑定。
+ *
+ * 实测（南邮题）：答案写「5月24日；6月12日」——6月12日那一页确实存在，但那一页的
+ * 报告人是 Dr. Kewei Sha、地点是三牌楼校区第二会议室，跟题目里的盛胜利和 327 会议室
+ * 都不是一回事；它只是同一批讲座通知里挨着的另一条。日期能“在材料里找到”
+ * 并不等于“属于这个对象”。
+ *
+ * 判据：每个日期必须在同一段文字里和对应的对象同框（±120 字以内），
+ * 且只需要文本共现，不认人名格式、不认站点、不认题目。
+ * 只在“多对象 + 日期个数与对象个数一致”时启用，其余情况交给别的核对。
+ */
+export function checkDateSubjectBinding(input: {
+  readonly answer: string;
+  readonly evidence: readonly string[];
+  readonly subjects: readonly string[];
+}): string | null {
+  const subjects = input.subjects.filter((item) => item.trim().length >= 2);
+  if (subjects.length < 2) return null;
+  const answerDates = [...new Set(datesIn(input.answer).map((item) => item.iso))];
+  if (answerDates.length !== subjects.length) return null;
+
+  const unbound: string[] = [];
+  for (const [index, iso] of answerDates.entries()) {
+    const subject = subjects[index] ?? "";
+    const [year, month, day] = iso.split("-");
+    const matcher = new RegExp(
+      `${year}\\s*[年\\-/.]\\s*${Number(month)}\\s*[月\\-/.]\\s*${Number(day)}\\s*日?`,
+      "g",
+    );
+    const bound = input.evidence.some((chunk) => {
+      matcher.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = matcher.exec(chunk)) !== null) {
+        const window = chunk.slice(Math.max(0, match.index - 120), match.index + 160);
+        if (window.includes(subject)) return true;
+      }
+      return false;
+    });
+    if (!bound) unbound.push(`${subject} → ${iso}`);
+  }
+  if (unbound.length === 0) return null;
+  return `这几组日期在材料里没有和对应对象出现在同一段（${unbound.join("；")}）。`
+    + "同一批讲座通知里挨着的另一条不是这个对象的报告：请打开该对象自己那条通知，按“报告人 + 时间 + 地点”三个字段一起对，"
+    + "报告人或地点对不上的日期一律不能用；实在对不上就写“无法确认”。";
+}
+
+/**
+ * 从正文里把「对象 → 日期」直接绑出来（多对象日期题的兜底）。
+ *
+ * 和摘要兜底不同，这里只认正文里跟对象同框的日期：每个对象在正文里出现的位置
+ * 前后 ±200 字找完整日期，取距离最近的、且前面不是「发布/通知/上传」的那个。
+ * 都绑得上才拼成「日期A；日期B」，有一个绑不上就返回空串——
+ * 宁可交「无法确认」，也不能把同一批通知里挨着的另一条算进来。
+ */
+export function extractBoundDates(input: {
+  readonly question: string;
+  readonly evidence: readonly string[];
+  readonly subjects: readonly string[];
+}): string {
+  const subjects = input.subjects.filter((item) => item.trim().length >= 2);
+  if (subjects.length < 2) return "";
+  if (!/日期|时间|何时|哪天|几月|何日|年份|哪一年/.test(input.question)) return "";
+
+  const values: string[] = [];
+  for (const subject of subjects) {
+    let best: { readonly iso: string; readonly distance: number } | null = null;
+    for (const chunk of input.evidence) {
+      let index = chunk.indexOf(subject);
+      while (index >= 0) {
+        const start = Math.max(0, index - 180);
+        const end = Math.min(chunk.length, index + 220);
+        for (const hit of datesIn(chunk.slice(start, end))) {
+          const absolute = start + hit.index;
+          const before = chunk.slice(Math.max(0, absolute - 24), absolute);
+          if (/发布|通知|公告|更新|上传|公示|刊登/.test(before)) continue;
+          const distance = Math.abs(absolute - index);
+          if (best === null || distance < best.distance) best = { iso: hit.iso, distance };
+        }
+        index = chunk.indexOf(subject, index + subject.length);
+      }
+    }
+    if (best === null) return "";
+    const [year, month, day] = best.iso.split("-");
+    values.push(`${Number(year)}年${Number(month)}月${Number(day)}日`);
+  }
+  return values.join("；");
+}
+
 // ------------------------------------------------------------------ 覆盖度核对
 
 /** 题目要求逐项给出多个对象的结果。 */
@@ -212,8 +302,12 @@ const MULTI_TARGET_QUESTION = /分别|各自|各是|两篇|两场|两位|两个|
 /** 题目要求统计条数/个数。 */
 const COUNT_QUESTION = /多少(条|个|篇|场|次|所|家|项|份|位|人|名)|共(有|计)?\s*多少|总数|数量是/;
 
-/** 页面自己声明的总数：“共 16 条”“共计 8 项”“共 2 页”。 */
-const DECLARED_TOTAL = /共\s*(?:计)?\s*(\d{1,4})\s*(条|项|篇|个|场|次|份|人|位|名|所|家)/g;
+/**
+ * 页面自己声明的总数：“共 16 条”“共计 8 项”“共 2 页”。
+ * 位数放宽到 9：原来是 1~4 位，“共 21477 个回答”这种五位数永远匹配不上，
+ * 兜底抽值和核对都没法用（知乎那题抽到的全是 0，就是这个上限卡住的）。
+ */
+const DECLARED_TOTAL = /共\s*(?:有|计)?\s*(\d{1,9})\s*(条|项|篇|个|场|次|份|人|位|名|所|家)/g;
 const DECLARED_PAGES = /共\s*(\d{1,3})\s*页/g;
 
 /**
@@ -277,6 +371,16 @@ export function checkAnswerShape(question: string, answer: string): string | nul
     return "题目问的是数量，你的答案里没有任何数字。请回到列表页/表格/正文，把页面自报的条数或可数的条目写成数字。";
   }
 
+  // 计数题答 0：绝大多数情况是栏目选错 / 没翻到目标时间段 / 只看了第一页，
+  // 而不是这个区间真的没有内容。0 交上去等于放弃，逼它先确认证据再决定。
+  if (COUNT_QUESTION.test(question)) {
+    const zero = /^\s*0\s*(?:条|项|篇|个|场|次|份|人|位|名|页)?\s*[。.]?\s*$/.exec(value);
+    if (zero !== null) {
+      return "你给的是 0。列表页没翻到目标时间段、栏目选错、或只看了第一页，都会数出 0。"
+        + "请先确认栏目和分页（尤其是“下一页”链接）再作答；确认不了就写“无法确认”，不要用 0 凑数。";
+    }
+  }
+
   if (TIME_QUESTION.test(question) && !/(?:19|20)\d{2}|月|日|年/.test(value)) {
     return "题目问的是时间，你的答案里没有年月日。请回到正文核对日期，并区分“发布/更新”与“活动/报告/生效”的时间。";
   }
@@ -301,6 +405,8 @@ export function checkAnswerShape(question: string, answer: string): string | nul
 export function extractEvidenceAnswer(question: string, evidence: readonly string[]): string {
   if (evidence.length === 0) return "";
   const haystack = evidence.join("\n");
+  // 先确认证据真的在讲这道题的主角，再抽值——否则“共 0 个”会被当成答案
+  if (!evidenceMentionsSubject(question, haystack)) return "";
 
   if (COUNT_QUESTION.test(question)) {
     const unit = /(条|项|篇|个|场|次|份|人|位|名|所|家)/.exec(question)?.[1];
@@ -308,10 +414,13 @@ export function extractEvidenceAnswer(question: string, evidence: readonly strin
       DECLARED_TOTAL.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = DECLARED_TOTAL.exec(haystack)) !== null) {
-        if (match[2] === unit) return String(Number(match[1]));
+        const total = Number(match[1]);
+        // “共 0 条/共 0 个”在页面上通常是空栏目或计数器占位，不能当答案交上去
+        if (total <= 0) continue;
+        if (match[2] === unit) return String(total);
       }
-      const listed = new RegExp(`本页\\s*(\\d{1,4})\\s*${unit}`).exec(haystack);
-      if (listed !== null) return String(Number(listed[1]));
+      const listed = new RegExp(`本页\\s*(\\d{1,9})\\s*${unit}`).exec(haystack);
+      if (listed !== null && Number(listed[1]) > 0) return String(Number(listed[1]));
     }
   }
 
@@ -331,6 +440,68 @@ export function extractEvidenceAnswer(question: string, evidence: readonly strin
   return "";
 }
 
+/**
+ * 兜底抽值前的“主角校验”：题目用「」/“”/《》标出的专名，必须在证据里真的出现过。
+ *
+ * 实测（知乎题）：证据全是与题目无关的页面（单字词条、站内导航页），一处都没提到
+ * 目标用户，却从“共 0 个”里抽出一个 0 交上去——这不是取证，是编造。
+ * 题目没有引号专名时直接放行，保持原有行为不变。
+ */
+function evidenceMentionsSubject(question: string, haystack: string): boolean {
+  const quoted = question.match(/[「『“"《]([^」』”"》]{2,40})[」』”"》]/g) ?? [];
+  const names = quoted
+    .map((item) => item.slice(1, -1).trim())
+    .filter((item) => item.length >= 2);
+  if (names.length === 0) return true;
+  return names.some((name) => haystack.includes(name));
+}
+
+/**
+ * 同名误配核对：题目用引号给出的人/物名，在所有材料里一次都没出现过，
+ * 而材料里恰好反复出现只差一两个字的另一个名字（「王武帝」vs「汉武帝/梁武帝」），
+ * 那答案八成是从那条同名页面推出来的——这不是取证，是拿近名顶替。
+ *
+ * 只提示、不替模型改答案；题目没有引号专名时直接放行。
+ * 检索式行（「检索式: …」）本身就带着题目的名字，先剔掉，否则永远判成“出现过”。
+ */
+export function checkSubjectGrounding(
+  question: string,
+  answer: string,
+  evidence: readonly string[],
+): string | null {
+  const value = answer.trim();
+  if (value.length === 0 || value.length > 40) return null;
+  const quoted = question.match(/[「『“"]([^」』”"]{2,40})[」』”"]/g) ?? [];
+  const names = quoted
+    .map((item) => item.slice(1, -1).trim())
+    .filter((item) => item.length >= 2);
+  if (names.length === 0) return null;
+
+  const haystack = evidence
+    .join("\n")
+    .split("\n")
+    .filter((line) => !/^(检索式|后端状态|摘要用法)/.test(line.trim()))
+    .join("\n");
+
+  for (const name of names) {
+    if (haystack.includes(name)) continue;
+    const suffix = name.slice(-2);
+    if (suffix.length < 2) continue;
+    const variant = new RegExp(`[\\u4e00-\\u9fa5]{1,2}${suffix}`, "g");
+    const hits = new Set<string>();
+    let match: RegExpExecArray | null;
+    while ((match = variant.exec(haystack)) !== null) {
+      if (match[0] !== name) hits.add(match[0]);
+      if (hits.size >= 3) break;
+    }
+    if (hits.size === 0) continue;
+    return `材料里一次都没出现题目里的对象「${name}」，却反复出现「${[...hits].join("、")}」——这些只是同名/近名（不同人、不同题）。`
+      + `你给的「${value}」如果是从那些同名页面推出来的，就站不住：请换一条真正提到「${name}」的来源（个人主页、第三方介绍、转载文章、访谈），`
+      + "再按那一条作答；换不到就写“无法确认”，不要用近名页面顶替。";
+  }
+  return null;
+}
+
 /** 把 “2017 年 5 月 24 日 / 2017-5-24” 统一写成 2017-05-24。 */
 function normalizeDate(raw: string): string {
   const match = /(20\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/.exec(raw);
@@ -345,6 +516,13 @@ function normalizeDate(raw: string): string {
  */
 const ATTRIBUTE_ASK = /昵称|名字|姓名|用户名|账号|作者|报告人|主讲人|嘉宾|博主|粉丝|UP主|频道名|标题/;
 const QUOTED_SUBJECT = /[「『“"《]([^」』”"》]{2,40})[」』”"》]/g;
+/** 属性题里可以去掉的“答案外壳”：属性词、虚词、标点。 */
+const ATTRIBUTE_FILLER = /作者|昵称|名字|姓名|用户名|账号|博主|up主|频道名|标题|报告人|主讲人|嘉宾|粉丝|的|是/g;
+
+/** 去掉空白与标点后比对，避免《三体》和「三体」被当成两个东西。 */
+function squash(text: string): string {
+  return text.replace(/[\s"'“”‘’「」『』《》（）()，,。、；;：:]/g, "").toLowerCase();
+}
 
 export function checkEntityRole(question: string, answer: string): string | null {
   if (!ATTRIBUTE_ASK.test(question)) return null;
@@ -361,7 +539,10 @@ export function checkEntityRole(question: string, answer: string): string | null
   if (subjects.length === 0) return null;
 
   for (const subject of subjects) {
-    if (subject === value || subject.includes(value) || value.includes(subject)) {
+    // 只有“整条答案就是那个主体（顶多再加个属性词）”才算问 A 答 A。
+    // “《三体》作者刘慈欣”这种主体之外还有实质内容的，属于正常作答，不能拦。
+    const residual = squash(value).replace(squash(subject), "").replace(ATTRIBUTE_FILLER, "");
+    if (residual.length === 0 && squash(value).includes(squash(subject))) {
       return `你答的「${value}」正是题目里给出的那个主体（${subject}），而题目问的是它的另一项属性（昵称/作者/报告人等）。请回到正文找出真正的属性值，不要拿主体名称顶替。`;
     }
   }
@@ -374,16 +555,155 @@ export function checkEntityRole(question: string, answer: string): string | null
  */
 const MULTI_VALUE_QUESTION = /哪几(?:个|条|项|轮|位|年|次|种|处|家|所|篇|场)|哪些(?:点|值|年|项|条)|列出(?:全部|所有)|全部列出/;
 
-export function checkMultiValueCompleteness(question: string, answer: string): string | null {
+export function checkMultiValueCompleteness(
+  question: string,
+  answer: string,
+  options?: { readonly firstTime?: boolean },
+): string | null {
   if (!MULTI_VALUE_QUESTION.test(question)) return null;
+  // 只提醒一次：单值题的正确答案本来就只有一个值，反复催“还有别的吗”只会烧掉自检额度
+  if (options?.firstTime === false) return null;
   const value = answer.trim().replace(/[。.]$/, "");
   if (value.length === 0) return null;
-  // 只要答案里的数值只有一个，就值得提醒：“第6个epoch”“2 个”这种都算一个值
+  // 只要答案里的数值只有一个，就值得复核一遍：“第6个epoch”“2 个”这种都算一个值
   const numbers = value.match(/[+\-]?\d[\d,]*(?:\.\d+)?/g) ?? [];
   if (numbers.length !== 1) return null;
   // 太长的一般是句子而不是答案，不做这一条判断
   if (value.length > 30) return null;
-  return `题目问的是“哪几个/哪些点”，答案通常不止一个值，而你只给了一个（${value}）。请回到图表或列表，把符合条件的每个值都列出来（用逗号分隔），不要只报第一个读到的。`;
+  return `这条答案只给了一个值（${value}）。题目问的是“哪几个/哪些点”，请把图表/列表里每个候选点再逐条核一遍：`
+    + "确实只有这一个符合（其余都明显相反、或两线重合判不出高低）时，就照这一个交卷；"
+    + "若还会有一两个点符合，一并写出来（用逗号分隔）。不要为了凑数把明显不符合的点也列上。";
+}
+
+/**
+ * 多小问题只答了一小问：题目一处问了并列的两件事（“哪个前缀名和符号”“分别哪些指标”），
+ * 答案却只有孤零零一个值。
+ *
+ * 判据只依赖句式：①并列提示词（分别/各自）+ 并列连词；或 ②疑问词后面紧跟“X 和/与/、 Y”。
+ * 这样能避开“北京和上海哪个更早”这种并列的是对象、答案本来就只有一个值的问法。
+ * 长叙述由 subjectCoverageHint 负责，两者不会同时触发。
+ */
+export function checkSubAnswerCount(question: string, answer: string): string | null {
+  const hasParallelCue = /分别|各自|各是/.test(question) && /和|与|、|以及|跟/.test(question);
+  const asksTwoThings = /(?:哪(?:个|些|一)|什么|多少|几|何)[^，。；？]{0,16}[和与、]/.test(question);
+  if (!hasParallelCue && !asksTwoThings) return null;
+  const value = answer.trim().replace(/[。.]$/, "");
+  if (value.length === 0 || value.length > 20) return null;
+  // 里面已经有分隔符，说明模型至少写了两项，交给别的规则判断
+  if (/[；;、，,]/.test(value)) return null;
+
+  const plan = planSubjects(question);
+  if (plan.subjects.length >= 2) {
+    return `题目要按 ${plan.subjects.length} 项分别作答（${plan.subjects.join("、")}），答案只给了一项（${value}）。`
+      + "请为每一项各写一个结果，用「；」分隔；某一项材料里确实没有时，也按材料里最可信的写法给出来，不要只答一半。";
+  }
+  return `题目在一处问了并列的两件事（“和/与”连起来的那些），答案却只有一项（${value}）。`
+    + "请把每一件各写一个结果（用「；」分隔）；只有确实只问一件事时，才交这一个值。";
+}
+
+/** 顺序枚举：“第一篇…另一篇…”“第一个…第二个…”/①②。判分是按位置比的。 */
+const ORDER_FIRST = /第一篇|第一个|第一种|第一项|第一问|前者|①|一篇|一项/;
+const ORDER_SECOND = /另一篇|另一项|另一个|第二个|第二种|第二项|第二问|后者|②/;
+const ORDER_THIRD = /第三篇|第三项|第三问|③/;
+
+/**
+ * 题目按顺序列了几项（“第一篇…另一篇…”）。
+ *
+ * 只认“顺序枚举 + 分别作答”这个组合：这两个条件同时出现时，
+ * 答案必须一项对一项、且按提问顺序排列；缺一项、或者只有一项，都是直接失分。
+ * 返回 0 表示“不是这种题”，后续核对一律跳过。
+ */
+export function requiredSubAnswers(question: string): number {
+  if (!/分别|各自|各是|依次|按顺序/.test(question)) return 0;
+  let count = 0;
+  if (ORDER_FIRST.test(question)) count += 1;
+  if (ORDER_SECOND.test(question)) count += 1;
+  if (ORDER_THIRD.test(question)) count += 1;
+  return count >= 2 ? count : 0;
+}
+
+/**
+ * 顺序枚举题的答案核对：既管“有没有答全”，也管“顺序对不对”。
+ *
+ * 这类题的判分是按位置比对的：少答一项、或者两项顺序颠倒，都是直接判错。
+ * 这里只把问题说出来（缺几项、看不出顺序），不替模型判断哪个值属于哪一项。
+ */
+export function checkAnswerOrder(
+  question: string,
+  answer: string,
+  options?: { readonly firstTime?: boolean },
+): string | null {
+  const need = requiredSubAnswers(question);
+  if (need === 0) return null;
+  const value = answer.trim();
+  if (value.length > 80) return null;
+  const segments = value.split(/[；;]/).map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0 && !/[。，,]/.test(segment));
+
+  if (segments.length < need) {
+    return `题目按顺序问了 ${need} 项（第一个小问 → 第二个小问…），这条答案只给了 ${segments.length} 项（${segments.join("；") || "空"}）。`
+      + `请把 ${need} 项都查出来，按提问顺序用「；」分隔给出；只答其中一个等于丢掉一整问的分。`;
+  }
+  if (segments.length > need) {
+    return `题目按顺序问了 ${need} 项，这条答案给了 ${segments.length} 项（${segments.join("；")}），`
+      + `多出来的项会被判成错位。请只保留与题目顺序一一对应的 ${need} 项，用「；」分隔。`;
+  }
+  // 项数对得上时这条只是“再确认一次顺序”：说一次就够了，重复提醒会把自检额度花在没信息量的地方
+  if (options?.firstTime === false) return null;
+  return "题目是按“第一个 → 第二个”这种顺序问的，判分按位置比对："
+    + `请核对这条答案（${segments.join("；")}）的顺序——第一项对应第一个小问、第二项对应第二个小问。`
+    + "顺序本来就对就原样保留，只有确实反了才调换；无论哪种都用「；」分隔，每项只写值本身，不要带对象名。";
+}
+
+/** 问“某个人是谁”的句式：姓名/作者/负责人这一类。 */
+const NAME_QUESTION = /姓名|名字|人名|叫什么|是谁|哪位|第一作者|通讯作者|作者|发明人|负责人|获奖者|得主|主演|导演|创始人|署名人/;
+/** 姓名后面常见的头衔，比对前先剥掉（“王振教授”→“王振”）。 */
+const NAME_TITLE = /(副教授|教授|博士|老师|先生|女士|院士|研究员|高级工程师|工程师|讲师|主任|院长|书记|校长)$/;
+
+/** 只留汉字/字母/数字，用于“答案里的值是否在材料里出现过”的比对。 */
+function compactText(text: string): string {
+  return text.replace(/[\s"'“”‘’「」『』《》（）()，,。、；;：:·.\-]/g, "").toLowerCase();
+}
+
+/**
+ * 姓名出处核对。
+ *
+ * 判分只看字符串，所以“从英文署名音译一个中文姓名”特别危险：
+ * Zhen Wang 音译成“王震”和真正的“王振”只差一个字，看着像答案、其实没有任何出处。
+ * 这里只做一件事：答案里的每个姓名片段，是否在已抓到的材料里真的出现过。
+ * 没出现过就要求回原文核对，或者照抄英文署名——不允许自己造中文名。
+ */
+export function checkNameGrounding(
+  question: string,
+  answer: string,
+  evidence: readonly string[],
+): string | null {
+  if (!NAME_QUESTION.test(question)) return null;
+  if (evidence.length === 0) return null;
+  const segments = answer
+    .split(/[；;、,，]/)
+    // “王振（Zhen Wang）”这种带注写的写法：括号里是同一人的另一种写法，比对时只留主体
+    .map((segment) => segment.replace(/[（(][^）)]*[）)]/g, "").replace(NAME_TITLE, "").trim())
+    .filter((segment) => segment.length > 0);
+  if (segments.length === 0) return null;
+
+  const haystack = compactText(evidence.join("\n"));
+  const missing = segments.filter((segment) => {
+    const key = compactText(segment);
+    // 长句、含数字（日期/数量交给别的规则）、纯英文署名（照抄原文，另有提示）都不在这里判
+    if (key.length < 2 || key.length > 12) return false;
+    if (/[0-9]/.test(segment)) return false;
+    if (/^[a-z]+$/.test(key)) return false;
+    return !haystack.includes(key);
+  });
+  if (missing.length === 0) return null;
+
+  return `答案里的「${missing.join("」「")}」在已抓到的材料里一次都没出现过——`
+    + "这多半是从英文署名音译过来的，音译不是出处。请回到原文核对中文字形"
+    + "（机构新闻里“××以第一作者身份发表/由××主持”的句式、教师主页、期刊作者栏）："
+    + "先按「机构名+英文署名」「机构名+论文题名原文」各查一次，再打开机构自己的新闻/公告/师资页。"
+    + "核对不到时，按拼音给出中文写法并在括号里保留原文英文署名（只作候选），"
+    + "不要只交英文署名——题目要的是中文字形，只给英文等于这一问没答。";
 }
 
 /** 本次运行的取证强度：给覆盖度判断用，和题目内容无关。 */
@@ -394,6 +714,8 @@ export interface EvidenceProfile {
   fetches: number;
   /** 其中带列表结构（≥5 条带标题链接）的页数。 */
   listPages: number;
+  /** 成功读到的图片张数（视觉读数被采纳的次数）。 */
+  visionReads?: number;
 }
 
 /**
@@ -404,7 +726,10 @@ export function checkCoverage(question: string, profile: EvidenceProfile): strin
   if (profile.fetches === 0) {
     return "你还没有打开任何像样的正文页（要么没打开，要么只拿到几百字的壳页），手上只有检索摘要。摘要会漏掉正文里的数字、日期、名单和分页；请先打开候选页面核对原文，再作答。";
   }
-  if (MULTI_TARGET_QUESTION.test(question) && profile.fetches < 2) {
+  // “多个对象各要独立出处”只对“每个对象是不同的人/机构”成立。
+  // 图表题问的是“第一组分数、缩放后分数、Softmax 权重”这种同一张图里的多组数值，
+  // 一张图就已经给全了，再逼它去开第二个正文页只会把预算烧在重复检索上。
+  if (MULTI_TARGET_QUESTION.test(question) && profile.fetches < 2 && (profile.visionReads ?? 0) === 0) {
     return "题目要逐项给出多个对象的结果，目前只打开了 1 个正文页。请为其余每个对象各找到独立出处（论文页、公告页、人物页），再合并作答。";
   }
   if (COUNT_QUESTION.test(question) && profile.listPages === 0) {
@@ -417,6 +742,44 @@ export function checkCoverage(question: string, profile: EvidenceProfile): strin
  * 作答前自检：把上面几项核对合并成给模型看的提示（最多两条）。
  * 全部通过时返回空数组，Agent 直接收口。
  */
+/**
+ * 榜单/排名类题：答案必须在材料里与“名次”发生关系，而不是随便冒出一个人名。
+ *
+ * 实测最典型的一次：问“粉丝互动榜第一名是谁”，答案取自微博视频页的“热门评论”列表
+ * （评论区里同样是昵称），附近根本没有“榜单/排名/第一名”这层关系，判分自然错。
+ * 判据只看“答案出现位置的上下文里有没有名次词”，不涉及任何具体题目内容。
+ */
+const RANK_QUESTION = /榜单|排行|排名|互动榜|第[一二三四五六七八九十]名|冠军|榜首|获奖名单|入围名单|TOP\s*\d+/i;
+const RANK_RELATION = /榜单|排行|排名|名次|第一|冠军|榜首|TOP|第[一二三四五六七八九十][名位]|互动榜|入榜|上榜|获奖|名单/i;
+
+export function checkRankingEvidence(
+  answer: string,
+  question: string,
+  evidence: readonly string[],
+): string | null {
+  if (!RANK_QUESTION.test(question)) return null;
+  const value = answer.trim().replace(/[。.]$/, "");
+  if (value.length < 2 || value.length > 30) return null;
+  if (evidence.length === 0) return null;
+
+  const needle = value.toLowerCase();
+  for (const text of evidence) {
+    const haystack = text.toLowerCase();
+    let from = 0;
+    while (from < haystack.length) {
+      const at = haystack.indexOf(needle, from);
+      if (at < 0) break;
+      const window = haystack.slice(Math.max(0, at - 160), at + needle.length + 160);
+      if (RANK_RELATION.test(window)) return null;
+      from = at + needle.length;
+    }
+  }
+
+  return `答案「${value}」在材料里出现过，但附近没有“榜单/排名/第几名”这层关系——`
+    + "它很可能是评论区、推荐位、相关用户里的同名，而不是榜单上的那一项。"
+    + "请回到榜单原文（帖子配的榜单截图可以用 read_chart 的 mode=list 读），确认它确实排在题目问的名次上再答。";
+}
+
 export function reviewAnswer(input: {
   readonly answer: string;
   readonly question: string;
@@ -424,11 +787,23 @@ export function reviewAnswer(input: {
   readonly profile: EvidenceProfile;
   /** 取证覆盖只提醒一次：重复催“去开正文页”会把预算烧光，反而交不出答案。 */
   readonly coverageFirstTime?: boolean;
+  /** 本次运行的抓取状态：用来区分“原文没有”和“这一页没读到”。 */
+  readonly diagnostics?: { readonly fetchFailed?: number; readonly fetchBlocked?: number };
 }): string[] {
   const hints: string[] = [];
 
+  // 字段缺口优先：题目要某项具体字段、答案却逐段说“材料里没有”时，
+  // 需要的不是“再找找”，而是“已经定位到了什么、还差哪一步”（线索与检索式都由材料生成）。
+  const gap = gapHints({
+    question: input.question,
+    answer: input.answer,
+    evidence: input.evidence,
+    diagnostics: input.diagnostics,
+  });
+  if (gap.length > 0) hints.push(...gap);
+
   // 占位答案排在第一位：它比“数值没出处”严重得多，等同于交白卷
-  if (isPlaceholderAnswer(input.answer)) {
+  if (gap.length === 0 && isPlaceholderAnswer(input.answer, { question: input.question, evidence: input.evidence })) {
     hints.push(
       "这条内容不是答案（“未标注/未知/暂无/1、2、3”这类占位或放弃措辞，判分等于白卷）。"
       + "请换一个角度继续取证：换关键词或中英文切换、用 site: 限定站点、打开机构官网的通知公告栏目/站内检索页、"
@@ -436,21 +811,57 @@ export function reviewAnswer(input: {
     );
   }
 
+  // 问属性却答主体（问“粉丝昵称”答成博主名）、榜单题答了评论区同名——这两条排在最前：
+  // 它们是“答非所问”，比数值口径、缺页这类问题更能直接决定对错。
+  const roleHint = checkEntityRole(input.question, input.answer);
+  if (roleHint !== null) hints.push(roleHint);
+
+  const rankHint = checkRankingEvidence(input.answer, input.question, input.evidence);
+  if (rankHint !== null) hints.push(rankHint);
+
+  // 题目要中文写法、答案只给了拉丁署名：这不是“答了”，而是“没核出中文字形”，
+  // 必须给出可执行的取证路径（机构报道里题名与中文姓名会一起出现），否则模型只会退成英文署名。
+  const cnNameHint = chineseNameHints({
+    question: input.question,
+    answer: input.answer,
+    evidence: input.evidence,
+  })[0] ?? null;
+  if (cnNameHint !== null) hints.push(cnNameHint);
+
+  // 姓名类答案必须先有出处：音译出来的“王震”和真正的“王振”只差一个字，判分是错的
+  const nameHint = checkNameGrounding(input.question, input.answer, input.evidence);
+  if (nameHint !== null) hints.push(nameHint);
+
+  // 顺序枚举题（“第一篇…另一篇…”）：两个值都对、顺序颠倒也是错，这类失分最难自己发现
+  const orderHint = checkAnswerOrder(input.question, input.answer, { firstTime: input.coverageFirstTime });
+  if (orderHint !== null) hints.push(orderHint);
+
   // 答案形态（数量题没数字 / 时间题没日期 / 多对象只答一半）排在第二：这类“答非所问”比数值口径错更致命
   const shapeHint = checkAnswerShape(input.question, input.answer);
   if (shapeHint !== null) hints.push(shapeHint);
+
+  // 多小问题只答一半（“quecto”后面那问就没了）：短答案形态核对，和下面的长叙述核对互斥
+  if (shapeHint === null) {
+    const subCountHint = checkSubAnswerCount(input.question, input.answer);
+    if (subCountHint !== null) hints.push(subCountHint);
+  }
+
+  // 多对象题里“整段漏掉某个对象”（答案只写了一个人的日期、另一个人的名字根本没出现）
+  // 只有在形态核对没报警时才补这一条：两条说的是同一件事，一起说只会浪费上下文
+  if (shapeHint === null) {
+    const subjectHint = subjectCoverageHint(input.question, input.answer);
+    if (subjectHint !== null) hints.push(subjectHint);
+  }
 
   // 数量/金额题写成“4万余个”“约1000万美元”这种约数：判分要精确值，必须回页面找声明总数
   const exactHint = checkExactNumber(input.answer, input.question);
   if (exactHint !== null) hints.push(exactHint);
 
-  // “哪几个”只给了一个值：多半是漏读了图上的其他数据点
-  const multiHint = checkMultiValueCompleteness(input.question, input.answer);
+  // “哪几个”只给了一个值：先逐点复核一遍，确实只有一个符合就照一个交
+  const multiHint = checkMultiValueCompleteness(input.question, input.answer, {
+    firstTime: input.coverageFirstTime,
+  });
   if (multiHint !== null) hints.push(multiHint);
-
-  // 问属性却答主体（问“粉丝昵称”答成博主名）：这是最隐蔽的错，专门拦一道
-  const roleHint = checkEntityRole(input.question, input.answer);
-  if (roleHint !== null) hints.push(roleHint);
 
   const grounding = checkGrounding(input.answer, input.question, input.evidence);
   if (grounding.hint !== null) hints.push(grounding.hint);

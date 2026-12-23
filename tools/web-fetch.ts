@@ -13,7 +13,7 @@
 
 import * as cheerio from "cheerio";
 import type { ToolDefinition } from "../core/types.ts";
-import { focusExcerpt } from "../core/excerpt.ts";
+import { fieldFacts, focusExcerpt } from "../core/excerpt.ts";
 import {
   browserHeaders,
   dateFrom,
@@ -25,6 +25,7 @@ import {
 } from "./http.ts";
 import { extractPdfText } from "./pdf.ts";
 import { firecrawlMode, firecrawlScrape, hasFirecrawl, markdownToText } from "./firecrawl.ts";
+import { rankImagesByRelevance } from "./vision.ts";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_CHARS = 3_000;
@@ -50,6 +51,58 @@ const CANDIDATE_SELECTORS = [
 const BOILERPLATE = /^(责任编辑|来源[:：]|编辑[:：]|作者[:：]|版权声明|免责声明|上一篇|下一篇|相关阅读|相关推荐|扫码|关注我们|返回顶部|分享到|原标题)/;
 
 /**
+ * 侧栏/推荐区的标题。微博、知乎、抖音的正文页都会在文末挂一块“关注推荐 / 相关推荐 / 猜你喜欢”，
+ * 里面是一串别人的昵称和简介——那不是正文，但纯文本抽取会把它们和正文连在一起。
+ * 实测后果很严重：模型把推荐位里的“司音007”当成微博粉丝互动榜的第一名交了上去。
+ */
+const SIDEBAR_HEADING = /^(关注推荐|推荐关注|相关推荐|热门推荐|猜你喜欢|你可能感兴趣|为你推荐|推荐阅读|热门话题|热门榜单|更多精彩|相关阅读|广告|推广|赞助内容|大家都在搜)/;
+/** 页脚导航：整行都是站点功能入口，永远不会是答案。 */
+const FOOTER_LINE = /^(帮助中心|微博客服|微博营销|举报中心|违规投诉|关于微博|客户端下载|微博招聘|网站备案|微博隐私|营业执照|自助服务|合作&服务|Copyright|©|ICP备|返回顶部)/i;
+
+/**
+ * 按段落剔除侧栏/推荐区：
+ *   - 命中侧栏标题后，连续吞掉后面的短行（人名 + 一句简介这种），遇到长句正文就恢复；
+ *   - 页脚导航行单独删。
+ * 一行都不改是不可能的（有的站点正文就短），所以剔完太短就退回原文。
+ */
+function stripSidebarSections(text: string): { text: string; removed: number } {
+  const lines = text.split("\n");
+  const kept: string[] = [];
+  let skipping = false;
+  let removed = 0;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.length === 0) {
+      if (!skipping) kept.push("");
+      continue;
+    }
+    if (SIDEBAR_HEADING.test(line)) {
+      skipping = true;
+      removed += 1;
+      continue;
+    }
+    if (skipping) {
+      // 侧栏条目都是短行；出现成句的长行说明回到正文了
+      if (line.length > 60 || (/[。！？!?]\s*$/.test(line) && line.length > 30)) {
+        skipping = false;
+        kept.push(raw);
+      } else {
+        removed += 1;
+      }
+      continue;
+    }
+    if (FOOTER_LINE.test(line)) {
+      removed += 1;
+      continue;
+    }
+    kept.push(raw);
+  }
+  const cleaned = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (cleaned.length < 60 && text.trim().length >= 200) return { text, removed: 0 };
+  return { text: cleaned, removed };
+}
+
+/**
  * 已知登录墙/强反爬站点：直接抓只会拿到 403 或空壳，
  * 提前失败并提示换来源，别把时间预算耗在必然失败的一次请求上。
  */
@@ -67,6 +120,75 @@ function isLoginWall(url: string): boolean {
     return LOGIN_WALL_HOSTS.some((pattern) => pattern.test(host));
   } catch {
     return false;
+  }
+}
+
+/**
+ * 分享短链：App 内“分享”出来的地址（v.douyin.com/xxxx、t.cn/xxxx 这类）。
+ * 短链本身没有正文，但它 302 之后的目标地址里通常带着真正的资源 ID
+ * （抖音是 ?sec_uid=，主页分享页形如 iesdouyin.com/share/user/<uid>?sec_uid=…）。
+ * 先把短链解开、还原成主页地址再抓，比直接抓短链有用得多。
+ */
+const SHORT_LINK_HOSTS: readonly RegExp[] = [
+  /(^|\.)v\.(douyin|iesdouyin)\.com$/,
+  /(^|\.)t\.cn$/,
+  /(^|\.)(dwz\.cn|url\.cn|tinyurl\.com)$/,
+];
+
+/** 宿主平台的“主页/分享页”形态：能从中抽出稳定的用户标识。 */
+const PROFILE_URL_PATTERNS: readonly RegExp[] = [
+  /(^|\.)(douyin|iesdouyin)\.com$/,
+  /(^|\.)(xiaohongshu|weibo|zhihu|bilibili)\.com$/,
+];
+
+function isShortLink(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, "");
+    return SHORT_LINK_HOSTS.some((pattern) => pattern.test(host));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 从跳转后的地址里还原出“能直接渲染的主页地址”。
+ * 抖音的分享页把 sec_uid 放在查询串里，直接拿它拼主页地址，比用手机号/uid 更稳。
+ */
+function profileUrlFromRedirect(finalUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(finalUrl);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.replace(/^www\./, "");
+  if (!PROFILE_URL_PATTERNS.some((pattern) => pattern.test(host))) return null;
+
+  const secUid = parsed.searchParams.get("sec_uid");
+  if (secUid !== null && /^MS4wLjAB[A-Za-z0-9_-]+$/.test(secUid) && /(douyin|iesdouyin)\.com$/.test(host)) {
+    return `https://www.douyin.com/user/${secUid}`;
+  }
+  // 其余平台（知乎/微博/小红书…）跳转目标本身就是主页地址，原样返回
+  return finalUrl;
+}
+
+/** 解开短链；解不开或跳转目标就是原地址时返回 null，交回正常流程。 */
+async function resolveShortLink(
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    const probe = await requestText(url, {
+      timeoutMs: Math.min(timeoutMs, 8_000),
+      signal,
+      maxBytes: 400_000,
+    });
+    const finalUrl = probe.finalUrl;
+    if (finalUrl === url || finalUrl.length === 0) return null;
+    return profileUrlFromRedirect(finalUrl) ?? finalUrl;
+  } catch {
+    return null;
   }
 }
 
@@ -141,6 +263,12 @@ export interface FetchOutcome {
   readonly eventDate: string | null;
   readonly text: string;
   readonly chars: number;
+  /**
+   * 原始 HTML 字节数。
+   * 正文/HTML 比例极低（例如 70KB 的 HTML 只抽出 800 字）说明抓到的是 JS 壳或反爬页，
+   * 这种页每个地址返回的都一样，继续抓同一域名纯属烧时间。
+   */
+  readonly htmlBytes?: number;
   readonly via: "direct" | "firecrawl" | "proxy" | "none";
   /** 页面结构（列表项/分页/文献元数据），列表页与论文页才有内容。 */
   readonly structure?: PageStructure;
@@ -150,6 +278,8 @@ export interface FetchOutcome {
   readonly images?: readonly PageImage[];
   /** 页面里指向原始数据文件的链接（.ipynb/.csv/.json）：比读图更可靠的兜底。 */
   readonly dataLinks?: readonly DataLink[];
+  /** 被当成侧栏/推荐区剔除的行数（用于告诉模型“这些不是正文”）。 */
+  readonly strippedLines?: number;
   readonly error?: string;
 }
 
@@ -157,8 +287,18 @@ export interface FetchOutcome {
 export interface PageImage {
   readonly url: string;
   readonly alt: string;
+  /**
+   * 真图注：<figcaption> 或同容器里 class 含 caption 的兄弟节点。
+   *
+   * 为什么不直接用 alt：很多站点（WordPress/Ghost 模板）把 alt 写成整篇文章标题，
+   * 它说明的是“这篇讲的什么”，不是“这张图画的什么”。排序时拿它打分，
+   * 全篇文章的图都会因为标题里的词一起加分，真正的数据图反而被压到后面。
+   */
+  readonly caption?: string;
   readonly width: number | null;
   readonly height: number | null;
+  /** 是否是正文里的配图（而不是页头 logo、侧栏头像这类装饰图）。 */
+  readonly inContent?: boolean;
 }
 
 /** 网页里指向原始数据的链接。 */
@@ -175,7 +315,7 @@ export interface FetchOptions {
 
 /** 抓取单个页面。失败时返回 ok=false 和可读的原因，不抛异常。 */
 export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Promise<FetchOutcome> {
-  const url = normalizeUrl(rawUrl);
+  let url = normalizeUrl(rawUrl);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
 
@@ -183,9 +323,16 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
     return emptyOutcome(rawUrl, "URL 不合法，只支持 http/https");
   }
 
+  // 分享短链先解开：它自己没正文，跳转目标里才有 sec_uid / 真实页面
+  if (isShortLink(url)) {
+    const resolved = await resolveShortLink(url, timeoutMs, options.signal);
+    if (resolved !== null) url = resolved;
+  }
+
   if (isLoginWall(url)) {
-    // 登录墙站点也先让 Firecrawl 试一次（它带渲染与住宅出口，偶尔能拿到公开可见部分）
-    const rescued = await rescue(url, maxChars, options);
+    // 登录墙站点也先让 Firecrawl 试一次（它带渲染与住宅出口，偶尔能拿到公开可见部分）；
+    // 但只给 8 秒：这类站点大概率读不到，不能让它一次吃掉半题预算。
+    const rescued = await rescue(url, maxChars, { ...options, timeoutMs: Math.min(timeoutMs, 8_000) });
     if (rescued !== null) return rescued;
     return emptyOutcome(url, "该站点需要登录才能看内容（匿名访问必被拦），请改用搜索结果摘要或换其他来源站点");
   }
@@ -243,10 +390,25 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
     if (scholarly !== null) return scholarly;
 
     const extracted = extract(body, response.finalUrl);
+    // 错误页伪装成正文：港交所这类站点会把“页面已删除/已迁移”当成 200 返回，
+    // 正文五百多字全是“请更新书签”，模型读完只会得出“公告里没有披露”。
+    // 这种页必须判失败，并明确告诉模型换真实链接，而不是让它当成证据。
+    if (looksLikeErrorPage(extracted.text)) {
+      return {
+        ...emptyOutcome(url, "这个地址返回的是“页面不存在/已迁移”的错误页，不是目标正文。请回到搜索结果换一条真实链接，或走站点自己的公告列表页找确切地址。"),
+        status: response.status,
+        finalUrl: response.finalUrl,
+      };
+    }
     // 栏目列表页的段落正文常常只有一百来字，但列表项才是真正的内容：
     // 只要抽到成规模的列表结构，就不算“正文过短”
     const hasList = extracted.structure.items.length >= 5;
-    if (extracted.text.length < 120 && !hasList) {
+    // HTML 很大、抽出的正文却极少：这是 JS 壳的典型比例（频道页常在 1% 以下）。
+    // 只看“正文长度”不够——这类页面能抽出几千字导航文本，全是噪声，正文并不短。
+    const thinPayload = response.bytes > 200_000
+      && extracted.text.length <= 6_000
+      && extracted.text.length / response.bytes < 0.02;
+    if ((extracted.text.length < 120 && !hasList) || thinPayload) {
       const rescued = await rescue(url, maxChars, options);
       // 救援拿的是渲染后的文字，原文里的图片/数据链接不能一起丢掉：
       // 图表题的图往往只在这份 HTML 里能定位到
@@ -270,11 +432,13 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
       eventDate: extracted.eventDate,
       text: truncate(extracted.text, maxChars),
       chars: extracted.text.length,
+      htmlBytes: response.bytes,
       via: "direct",
       structure: extracted.structure,
       facts: extracted.facts,
       images: extracted.images,
       dataLinks: extracted.dataLinks,
+      strippedLines: extracted.strippedLines,
     };
   } catch (error) {
     const rescued = await rescue(url, maxChars, options);
@@ -298,10 +462,25 @@ async function rescue(
   options: FetchOptions,
 ): Promise<FetchOutcome | null> {
   if (hasFirecrawl() && firecrawlMode() !== "off") {
-    const scraped = await firecrawlScrape(url, 12_000);
+    // 懒加载列表页要等 JS 挂条目：12 秒只够拿到页面骨架，得给渲染留时间
+    const lazy = isLazyListPage(url);
+    const target = lazy ? expandLazyListUrl(url) : url;
+    const scraped = await firecrawlScrape(
+      target,
+      // 非列表页给“调用方剩余时间”与 12 秒取小：失败路径不能独占整题预算
+      lazy ? 70_000 : Math.min(options.timeoutMs ?? 12_000, 12_000),
+      lazy
+        ? { waitForMs: 8_000, minimalBody: true, ignoreCache: true, maxChars: 400_000, cacheable: false }
+        : {},
+    );
     if (scraped.ok) {
-      const text = markdownToText(scraped.markdown);
-      if (text.length >= 120) {
+      const raw = markdownToText(scraped.markdown);
+      const stripped = stripSidebarSections(raw);
+      // 列表页的价值在“标题 + 计数”：把降序前几名顶到正文最前，截断时不会被切掉
+      const counted = lazy || countedRowsHint(scraped.markdown) ? countedListSection(scraped.markdown) : null;
+      const text = counted === null ? stripped.text : `${counted}\n\n${stripped.text}`;
+      // 错误页也走 Firecrawl 就白花额度：先判定，是错误页就不当成救援成功
+      if (text.length >= 120 && !looksLikeErrorPage(text)) {
         return {
           ok: true,
           url,
@@ -316,12 +495,120 @@ async function rescue(
           via: "firecrawl",
           // 渲染后的 markdown 里保留了图片语法，图片地址要从这里捞，否则图表题直接断粮
           images: imagesFromMarkdown(scraped.markdown, url),
+          strippedLines: stripped.removed,
         };
       }
     }
   }
 
   return tryProxy(url, options);
+}
+
+/**
+ * 懒加载列表页：条目由 JS 挂上去，普通 HTTP 抓到的永远只是页面骨架。
+ * 视频频道（/@xx/videos）、专栏/文章列表、商品列表都属于这一类。
+ */
+const LAZY_LIST_HINT = /(?:\/(?:videos?|shorts|playlist|lists?|channel|posts|articles|media|products)(?:\/|$|\?)|[?&](?:sort|tab|view)=)/i;
+const LAZY_LIST_HOSTS: readonly RegExp[] = [
+  /(^|\.)youtube\.com$/, /(^|\.)youtu\.be$/, /(^|\.)vimeo\.com$/, /(^|\.)bilibili\.com$/,
+  /(^|\.)twitch\.tv$/, /(^|\.)instagram\.com$/, /(^|\.)tiktok\.com$/,
+];
+
+function isLazyListPage(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, "");
+    if (LAZY_LIST_HOSTS.some((pattern) => pattern.test(host)) && LAZY_LIST_HINT.test(parsed.pathname + parsed.search)) {
+      return true;
+    }
+    return LAZY_LIST_HINT.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 列表项自带的计数（播放量/阅读量/浏览量）：标题行后面紧跟“1.4M1y ago”“22K views”“1.1萬次觀看”。
+ * 正文抽取会把这些数字当成噪声，模型没法比较大小；这里把「标题 + 紧随其后的计数」配对，
+ * 归一成数字后降序排列，前 10 名单独成段，模型一眼就能看出最大项。
+ * 不绑定任何站点结构：只要“上一行是标题、下一行是带 K/M/萬 的计数”就成立。
+ */
+const COUNT_LINE = /^([\d.,]+)\s*([KMB萬万])?(?:\s*\d+\s*(?:h|d|w|mo|m|y)\s*ago|\s*(?:views?|次觀看|次观看|次播放|播放|觀看|观看))/i;
+const COUNT_SUFFIX: Readonly<Record<string, number>> = { K: 1e3, M: 1e6, B: 1e9, 萬: 1e4, 万: 1e4 };
+
+function countFrom(line: string): number | null {
+  const hit = COUNT_LINE.exec(line);
+  if (hit === null) return null;
+  const base = Number(hit[1].replace(/,/g, ""));
+  if (!Number.isFinite(base)) return null;
+  const suffix = (hit[2] ?? "").toUpperCase();
+  const mult = COUNT_SUFFIX[suffix] ?? COUNT_SUFFIX[hit[2] ?? ""] ?? 1;
+  return Math.round(base * mult);
+}
+
+/** 页面里是否有“多条带 K/M/萬 的计数行”——有就值得做一次计数列表提取。 */
+function countedRowsHint(markdown: string): boolean {
+  return /\n\s*[\d.,]+\s*(?:[KMB萬万])?\s*(?:\d+\s*(?:h|d|w|mo|m|y)\s*ago|(?:views?|次觀看|次观看|次播放))/i.test(markdown);
+}
+
+/** 从渲染后的 Markdown 里抽出带计数的条目，按数值降序取前 limit 名。 */
+export function countedListSection(markdown: string, limit = 10): string | null {
+  const lines = markdown.split(/\r?\n/).map((line) => line.trim());
+  const rows: { title: string; value: number }[] = [];
+  let pending = "";
+  for (const line of lines) {
+    if (line.length === 0) continue;
+    const value = countFrom(line);
+    if (value !== null) {
+      if (pending.length > 0) rows.push({ title: pending, value });
+      pending = "";
+      continue;
+    }
+    const link = /^#{1,6}\s*\[(.+?)\]\(([^)]*)\)/.exec(line);
+    if (link !== null) {
+      pending = link[1].trim();
+      continue;
+    }
+    // 普通短行也可以当标题候选；URL、纯数字、表格分隔线不参与
+    if (line.length >= 4 && line.length <= 200 && !/^https?:/i.test(line) && !/^[\d.,\s]+$/.test(line)) {
+      pending = line.replace(/\\([_*[\]()#<>|])/g, "$1").trim();
+    }
+  }
+  if (rows.length < 5) return null;
+  rows.sort((a, b) => b.value - a.value);
+  const top = rows.slice(0, limit);
+  const body = top
+    .map((row, index) => `${index + 1}. ${row.value.toLocaleString("en-US")} | ${row.title.slice(0, 120)}`)
+    .join("\n");
+  // 这里数的是“这一次渲染拿到了多少条”，不是站点一共有多少条：
+  // 频道页、商品列表这类懒加载页面只会渲染滚到过的部分（YouTube 频道常见只给前几百条），
+  // 写成“共 N 条”会让模型把“已加载里的最大值”当成“全库最大值”，所以如实标注。
+  return `[条目计数列表 · 按数值降序 · 已加载 ${rows.length} 条（懒加载页面可能只渲染了一部分，不代表全量）· 前 ${top.length} 名]\n${body}`;
+}
+
+/**
+ * 有些列表站的默认布局只加载首屏，换成“全量网格”视图才会一次把条目全列出来。
+ * 这里只补查询参数，不改路径、不解析页面结构。
+ */
+function expandLazyListUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, "");
+    if (/(^|\.)youtube\.com$/.test(host)
+      && /\/(?:@[^/]+|channel\/[^/]+|c\/[^/]+)\/videos\/?$/.test(parsed.pathname)) {
+      if (!parsed.searchParams.has("flow")) parsed.searchParams.set("flow", "grid");
+      parsed.searchParams.delete("view");
+      parsed.searchParams.delete("sort");
+      parsed.searchParams.delete("flow");
+      parsed.searchParams.set("view", "0");
+      parsed.searchParams.set("sort", "p");
+      parsed.searchParams.set("flow", "grid");
+      return parsed.toString();
+    }
+  } catch {
+    // 解析失败就按原样抓
+  }
+  return url;
 }
 
 /** 把救援结果和原生 HTML 里抽到的图片/数据链接合到一起（HTML 抽到的优先）。 */
@@ -364,7 +651,8 @@ export function imagesFromMarkdown(markdown: string, baseUrl: string): PageImage
     if (!/^https?:/i.test(absolute) || seen.has(absolute)) continue;
     if (IMAGE_NOISE.test(absolute) || /\.svg(?:$|[?#])/i.test(absolute)) continue;
     seen.add(absolute);
-    result.push({ url: absolute, alt, width: null, height: null });
+    // Markdown 正文里的图就是正文配图（Firecrawl 已经把页头/侧栏剔掉了）
+    result.push({ url: absolute, alt, width: null, height: null, inContent: true });
     if (result.length >= 8) break;
   }
   return result;
@@ -673,6 +961,7 @@ interface Extracted {
   readonly facts: readonly string[];
   readonly images: readonly PageImage[];
   readonly dataLinks: readonly DataLink[];
+  readonly strippedLines: number;
 }
 
 /** 从 HTML 里抽标题、时间、正文，以及列表/文献结构。 */
@@ -737,7 +1026,20 @@ export function extract(html: string, finalUrl: string): Extracted {
   // 宁可多带一点导航字，也别把整页正文丢成 0 字
   if (best.length < 200 && cleanBodyText.length > 400) best = cleanBodyText;
 
-  return { title, publishedAt, eventDate, text: best, structure, facts, images, dataLinks };
+  // 侧栏/推荐区剔除：这些区块的“人名/账号/榜单名”最容易冒充答案
+  const stripped = stripSidebarSections(best);
+
+  return {
+    title,
+    publishedAt,
+    eventDate,
+    text: stripped.text,
+    structure,
+    facts,
+    images,
+    dataLinks,
+    strippedLines: stripped.removed,
+  };
 }
 
 /**
@@ -804,7 +1106,10 @@ export function extractStructure($: cheerio.CheerioAPI, finalUrl: string): PageS
 
   $("a[href]").each((_, element) => {
     const node = $(element);
-    if (node.closest("nav,header").length > 0) return;
+    // 导航/页头里的链接以前整段跳过。可是「学术交流」「通知公告」这类栏目入口恰好就在导航里，
+    // 整段跳过等于把“换到列表页”的唯一入口堵死——首页抓下来只剩几条带日期的新闻，
+    // 模型根本看不见栏目，只能回去继续换检索词。现在只跳过导航里的非栏目链接（见下）。
+    const inChrome = node.closest("nav,header").length > 0;
 
     const href = (node.attr("href") ?? "").trim();
     if (href.length === 0 || href.startsWith("#") || /^(javascript|mailto|tel):/i.test(href)) return;
@@ -829,16 +1134,24 @@ export function extractStructure($: cheerio.CheerioAPI, finalUrl: string): PageS
       if (nextPage === null && /^(下一页|下页|next)/i.test(pagerLabel)) nextPage = absolute;
     }
 
-    if (text.length < 6 || text.length > 120) return;
-    if (seen.has(absolute)) return;
-
-    // 栏目入口：院系首页上的“本科生通知”“通知公告”这类链接。
+    // 栏目入口：院系首页/导航里的“学术交流”“通知公告”这类链接。
     // 它们不算列表条目（没有日期、不是一篇文章），但正是换到列表页的入口。
-    const isColumn = /\/(?:list|index)\.(?:htm|html|jsp|php)$/i.test(absolute);
-    if (isColumn) {
-      if (sections.length < 12 && text.length <= 30) sections.push({ title: text, url: absolute, date: null });
+    // 标签常常只有 2–4 个字（「学术交流」），所以这里不能用列表条目的 6 字下限。
+    const isColumn = /\/(?:list|index)\d*\.(?:htm|html|jsp|php)$/i.test(absolute)
+      || /\/list\d*\.(?:psp|aspx?)$/i.test(absolute);
+    if (isColumn && text.length >= 2 && text.length <= 30) {
+      // 「书记信箱：xxx@xx.edu」这类联系方式不是栏目，混进列表只会占位
+      if (/[@：:]/.test(text)) return;
+      if (sections.length < 40 && !seen.has(absolute)) {
+        seen.add(absolute);
+        sections.push({ title: text, url: absolute, date: null });
+      }
       return;
     }
+    if (inChrome) return;
+
+    if (text.length < 6 || text.length > 120) return;
+    if (seen.has(absolute)) return;
     if (/^https?:\/\/[^/]+\/?$/i.test(absolute)) return;
 
     const container = node.closest("li,tr,dd,dl,div,section,article");
@@ -870,7 +1183,7 @@ export function extractStructure($: cheerio.CheerioAPI, finalUrl: string): PageS
 
   return {
     items: kept.slice(0, 40),
-    sections: sections.slice(0, 12),
+    sections: sections.slice(0, 40),
     nextPage,
     pagination,
     links,
@@ -937,17 +1250,26 @@ function uniqueMeta($: cheerio.CheerioAPI, names: readonly string[]): string[] {
  * 抽页面里的图片。判据只看图片本身，不看题目：
  *   - 只取 http(s) 图片，跳过 data:、svg 图标和明显的装饰图（logo/icon/头像/二维码/1x1）；
  *   - 声明尺寸小于 160px 的当图标丢掉（没有尺寸声明的不做这个判断，很多博客不写 width/height）；
- *   - og:image 排最前（它通常是文章主图），其余按在页面里出现的顺序，最多 8 张。
+ *   - og:image 排最前（它通常是文章主图），其余按在页面里出现的顺序，最多 24 张（候选池，
+ *     读哪几张由相关性排序决定，见 MAX_PAGE_IMAGES）。
  * 图表题的答案只看得到在这里：正文是文字，曲线上的数值只存在于图片像素里。
  */
-const IMAGE_NOISE = /(logo|favicon|icon|avatar|sprite|badge|qrcode|qr_?code|placeholder|spacer|blank|loading|spinner|emoji|button|share|wechat|weixin|weibo|douyin|arrow)/i;
+const IMAGE_NOISE = /(logo|favicon|icon|avatar|sprite|badge|qrcode|qr_?code|placeholder|spacer|blank|loading|spinner|emoji|button|share|wechat|weixin|weibo|douyin|arrow|yt3\.ggpht\.com|measurement|gen_204|beacon|analytic)/i;
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif)(?:$|[?#])/i;
+/**
+ * 一页最多留几张候选图。
+ * 原来是 8 张、按页面出现顺序截断：长文章（技术博客、图文教程）常有二三十张图，
+ * 真正含数值的那张往往排在十几位，被截断后连候选都不是，读图只能读到开头的示意图。
+ * 放宽到 24 张只是**候选池**，读哪几张仍由“文件名/图注与题目的重合度”排序后决定，
+ * 视觉调用次数一分不多。
+ */
+const MAX_PAGE_IMAGES = 24;
 
 export function collectImages($: cheerio.CheerioAPI, finalUrl: string): PageImage[] {
   const result: PageImage[] = [];
   const seen = new Set<string>();
 
-  const push = (raw: string, alt: string, width: number | null, height: number | null): void => {
+  const push = (raw: string, alt: string, width: number | null, height: number | null, inContent = false, caption = ""): void => {
     const value = (raw ?? "").trim();
     if (value.length === 0 || value.startsWith("data:")) return;
     let absolute = "";
@@ -961,39 +1283,68 @@ export function collectImages($: cheerio.CheerioAPI, finalUrl: string): PageImag
     if (IMAGE_NOISE.test(absolute) || IMAGE_NOISE.test(alt)) return;
     if (/\.svg(?:$|[?#])/i.test(absolute)) return;
     // 声明尺寸很小的当图标：只有“宽高都给了且都小于 160”才敢判定
-    if (width !== null && height !== null && width < 160 && height < 160) return;
-    if (result.length >= 8) return;
+    if (!inContent && width !== null && height !== null && width < 160 && height < 160) return;
+    if (result.length >= MAX_PAGE_IMAGES) return;
     seen.add(absolute);
     result.push({
       url: absolute,
       alt: alt.replace(/\s+/g, " ").trim().slice(0, 80),
+      caption: caption.replace(/\s+/g, " ").trim().slice(0, 160),
       width,
       height,
+      inContent,
     });
   };
 
   const og = $('meta[property="og:image"], meta[name="og:image"]').first().attr("content");
-  if (typeof og === "string") push(og, $('meta[property="og:title"]').attr("content") ?? "文章主图", null, null);
+  if (typeof og === "string") push(og, $('meta[property="og:title"]').attr("content") ?? "文章主图", null, null, true);
 
   $("img").each((_, element) => {
     const node = $(element);
     // 懒加载图片的真实地址常在 data-* 里，src 只是占位图
     const src = node.attr("src") ?? node.attr("data-src") ?? node.attr("data-original")
-      ?? node.attr("data-lazy-src") ?? node.attr("data-actualsrc") ?? "";
+      ?? node.attr("data-lazy-src") ?? node.attr("data-lazy") ?? node.attr("data-actualsrc") ?? "";
     if (src.length === 0) return;
     const alt = node.attr("alt") ?? node.attr("title") ?? node.attr("aria-label") ?? "";
-    push(src, alt, toPixels(node.attr("width")), toPixels(node.attr("height")));
+    // 真图注：<figure><figcaption> 优先，其次同容器里 class 含 caption 的兄弟节点。
+    // 图注写的是“这张图画的什么”（准确率对比 / 训练损失 …），alt 常只是整篇文章标题。
+    const figCaption = node.closest("figure").find("figcaption").first().text();
+    const caption = figCaption.trim().length > 0
+      ? figCaption
+      : node.parent().find("[class*=caption], [class*=Caption], [class*=desc], [class*=Desc]").first().text();
+    const width = toPixels(node.attr("width"));
+    const height = toPixels(node.attr("height"));
+    // 正文配图判定：图够大，或者它落在正文化容器里。
+    // 微博/公众号的榜单截图常是 1:1 长图，DOM 上就在 post 正文容器里，
+    // 之前只按尺寸判断，会把这类截图当图标丢掉，模型只能去文字里瞎猜。
+    const inContentRaw = (width ?? 0) >= 240
+      || (height ?? 0) >= 240
+      || node.closest("article, main, [class*=content], [class*=article], [class*=status], [class*=pic], [class*=photo], [class*=media], [class*=detail], [class*=post]").length > 0;
+    // 但“在正文容器里”不等于“是正文配图”：微博的会员图标、头像、占位图都嵌在正文容器里。
+    // 这类图的文件名有明显特征（vip_7.png / xxx_default.png / aria.png…），只降级、不剔除。
+    const inContent = inContentRaw && !/(vip_|aria|avatar|default|icon|logo|badge|sprite|placeholder|yt3\.ggpht\.com)/i.test(src);
+    push(src, alt, width, height, inContent, caption);
+  });
+
+  // 背景图（部分站点的榜单截图用 background-image 挂出来）
+  $("[style*=background-image]").each((_, element) => {
+    if (result.length >= MAX_PAGE_IMAGES) return;
+    const style = ($(element).attr("style") ?? "");
+    const match = /background-image\s*:\s*url\(['"]?([^'")]+)['"]?\)/i.exec(style);
+    if (match === null) return;
+    push(match[1], "", null, null, true);
   });
 
   // 有扩展名的图片链接（博客常把图表放在 <a href=".../fig1.png"> 里）
   $("a[href]").each((_, element) => {
-    if (result.length >= 8) return;
+    if (result.length >= MAX_PAGE_IMAGES) return;
     const href = ($(element).attr("href") ?? "").trim();
     if (!IMAGE_EXT.test(href)) return;
-    push(href, $(element).text(), null, null);
+    push(href, $(element).text(), null, null, true);
   });
 
-  return result;
+  // 正文配图排前面：读图时优先读它们
+  return result.sort((left, right) => Number(right.inContent === true) - Number(left.inContent === true));
 }
 
 function toPixels(value: string | undefined): number | null {
@@ -1029,6 +1380,20 @@ export function collectDataLinks($: cheerio.CheerioAPI, finalUrl: string): DataL
  * 把结构渲染成给模型看的文本。
  * 列表页给出「日期 | 标题 | 链接」，模型才能按时间范围逐条数清楚、必要时再打开详情页。
  */
+/** 结果区里优先露脸的栏目类型：内容是“会更新的一串条目”的那种栏目。 */
+const CONTENT_COLUMN_LABEL = /(通知|公告|学术|报告|讲座|论坛|会议|动态|新闻|交流|公示|活动|科研)/;
+
+/**
+ * 栏目入口排序：导航里有三十多个标签，结果预算只够露 20 个，
+ * 露哪些直接决定模型找不找得到路。这里按“标签像不像内容栏目”分组，
+ * 组内保持页面原顺序——只认标签用词，不认站点。
+ */
+function rankSections(sections: readonly ListItem[]): ListItem[] {
+  const content = sections.filter((item) => CONTENT_COLUMN_LABEL.test(item.title));
+  const rest = sections.filter((item) => !CONTENT_COLUMN_LABEL.test(item.title));
+  return [...content, ...rest].slice(0, 20);
+}
+
 export function renderStructure(structure: PageStructure): string {
   const lines: string[] = [];
 
@@ -1078,10 +1443,21 @@ export function renderStructure(structure: PageStructure): string {
   }
 
   if (structure.sections.length > 0) {
-    const entries = structure.sections
-      .map((item) => `${item.title.slice(0, 20)} → ${item.url.slice(0, 100)}`)
+    // 栏目入口可能是一整套导航（首页 30 多个栏目标签），同一站点前缀反复出现会吃掉整个结果预算，
+    // 所以跟第一个栏目同源的链接一律缩成相对路径——模型照样能拼回绝对地址。
+    const picked = rankSections(structure.sections);
+    let origin = "";
+    try {
+      origin = new URL(picked[0].url).origin;
+    } catch {
+      origin = "";
+    }
+    const shorten = (raw: string): string => (origin.length > 0 && raw.startsWith(origin) ? raw.slice(origin.length) || "/" : raw);
+    const entries = picked
+      .map((item) => `${item.title.slice(0, 14)} → ${shorten(item.url).slice(0, 60)}`)
       .join("；");
-    lines.push(`栏目入口: ${entries}`);
+    const omitted = structure.sections.length - picked.length;
+    lines.push(`栏目入口: ${entries}${omitted > 0 ? `（另有 ${omitted} 个导航标签未列出）` : ""}`);
   }
 
   return lines.join("\n");
@@ -1133,6 +1509,48 @@ function emptyOutcome(url: string, error: string): FetchOutcome {
   };
 }
 
+/**
+ * 错误页识别：HTTP 200，但正文是一段“页面已删除/已迁移/找不到”的模板文案。
+ *
+ * 港交所 listconews 的链接只要日期或文件名不对，返回的就是这种页：中英繁体三段
+ * 同样的话、五百多字、标题还是机构名。不识别就会当成“公告正文”，模型读完得出
+ * “公告里没有披露这个数”，整道题作废（实测 h3 就是这样交白卷的）。
+ * 只对短正文生效，正常长文里偶尔出现“404”字样不会被误判。
+ */
+const ERROR_PAGE_WORDS = /页面不存在|网页不存在|頁面不存在|網頁不存在|页面未找到|頁面未找到|页面已删除|頁面已刪除|已删除或已迁移|已刪除或已遷移|位置已更改|位置已變更|变更名称或被删除|變更名稱或被刪除|no longer available|page requested may have been relocated|404 not found|404 error/i;
+
+function looksLikeErrorPage(text: string): boolean {
+  if (text.length > 1_500) return false;
+  return ERROR_PAGE_WORDS.test(text);
+}
+
+/**
+ * 跳转壳提示：请求地址和落地地址差得远时，明确告诉模型“你落到了别的页面”。
+ *
+ * 实测：platform.minimaxi.com/document/Announcement?key=xxx 会 302 到
+ * platform.minimax.cn/docs/guides/models-intro（开放平台的模型介绍页），
+ * 抓回来 2000 多字与题目无关的正文却标成“成功”，模型直接当证据用了。
+ * 同一站点内的短链、参数跳转不算（避免噪音），只在换站或换栏目时提示。
+ */
+function jumpNote(requested: string, landed: string): string | null {
+  try {
+    const from = new URL(requested);
+    const to = new URL(landed);
+    if (from.href === to.href) return null;
+    const sameHost = from.hostname.replace(/^www\./, "") === to.hostname.replace(/^www\./, "");
+    if (sameHost && from.pathname === to.pathname) return null;
+    const fromSection = from.pathname.split("/").filter(Boolean)[0] ?? "";
+    const toSection = to.pathname.split("/").filter(Boolean)[0] ?? "";
+    if (sameHost && fromSection.length > 0 && fromSection === toSection) return null;
+    return [
+      `跳转提示: 请求的是 ${from.href}，实际落到 ${to.href}（${sameHost ? "同站换了栏目" : "跨站跳转"}）`,
+      "这个页面很可能不是你要的正文页（首页/介绍页/登录页常这样接住深链）。若正文对不上题目，请回搜索结果换一条链接，别用这里的文字作答。",
+    ].join("\n");
+  } catch {
+    return null;
+  }
+}
+
 function safeOrigin(url: string): string {
   try {
     return new URL(url).origin;
@@ -1149,9 +1567,39 @@ function describe(error: unknown): string {
   return String(error);
 }
 
+/** 只留字母数字的词，用来比较“这条 alt 是不是就是文章标题”。 */
+function labelWords(text: string): string[] {
+  return (text.toLowerCase().match(/[a-z0-9\u4e00-\u9fa5]+/g) ?? []).filter((word) => word.length > 1);
+}
+
+/**
+ * alt 和图名高度重合时，把它当成“整篇主题标签”丢掉。
+ *
+ * 模板常把整篇文章标题写进每张图的 alt：它只能说明“这张图属于哪篇文章”，
+ * 对“哪张图才是准确率曲线”毫无区分力，留着只会让错图排到第一位
+ * （fast.ai 那题就是第一张图带着整篇标题当 alt，第二、三张 alt 为空，排序被它压平）。
+ */
+function overlapsTitle(alt: string, title: string): boolean {
+  const altWords = labelWords(alt);
+  const titleWords = labelWords(title);
+  if (altWords.length === 0 || titleWords.length === 0) return false;
+  const titleSet = new Set(titleWords);
+  const hit = altWords.filter((word) => titleSet.has(word)).length;
+  return hit / altWords.length >= 0.6;
+}
+
+/** 排序与展示用的图注：真图注优先，标题式 alt 一律留空。 */
+function imageLabel(image: PageImage, pageTitle: string): string {
+  const caption = (image.caption ?? "").trim();
+  if (caption.length > 0) return caption;
+  const alt = (image.alt ?? "").trim();
+  if (alt.length === 0) return "";
+  return overlapsTitle(alt, pageTitle) ? "" : alt;
+}
+
 export const webFetchTool: ToolDefinition = {
   name: "web_fetch",
-  description: "抓取指定网页、PDF 或学术接口 JSON 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、发布时间、活动/报告时间、正文片段；如果页面是栏目列表页，还会整理出「日期 | 标题 | 链接」列表、分页线索，以及页面自报的「共 N 条 / 共 M 页」；如果是论文/文献页，会额外给出题名与作者。统计条数、按时间段清点通知、查论文作者时都应打开列表页或论文页，不要只看检索摘要。查论文/作者/期刊/DOI 时可以直接传 Crossref（https://api.crossref.org/works?query.bibliographic=关键词&rows=5）或 OpenAlex（https://api.openalex.org/works?search=关键词）的接口地址，会整理成按署名顺序的作者列表。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。如果页面里有图表/截图，结果会单独列出“页面图片”及其地址；题目问“图中哪几个点/曲线谁更高”这类需要看图的问题时，用 read_chart 读取这些图片，正文里不会有这些数值；页面里若链接了 .ipynb/.csv 等原始数据文件，也会列在“原始数据链接”里。",
+  description: "抓取指定网页、PDF 或学术接口 JSON 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、发布时间、活动/报告时间、字段线索（日期/作者/来源/编号/播放量等精确值就近摘出）、正文片段；如果页面是栏目列表页，还会整理出「日期 | 标题 | 链接」列表、分页线索，以及页面自报的「共 N 条 / 共 M 页」；如果是论文/文献页，会额外给出题名与作者。统计条数、按时间段清点通知、查论文作者时都应打开列表页或论文页，不要只看检索摘要。查论文/作者/期刊/DOI 时可以直接传 Crossref（https://api.crossref.org/works?query.bibliographic=关键词&rows=5）或 OpenAlex（https://api.openalex.org/works?search=关键词）的接口地址，会整理成按署名顺序的作者列表。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。如果页面里有图表/截图，结果会单独列出“页面图片”及其地址（正文里嵌的标为“正文配图”）；题目问“图中哪几个点/曲线谁更高”“榜单/名单里第几名是谁”这类内容通常只存在于图片里，正文抽取不到，请用 read_chart 读取这些图片。页面里若链接了 .ipynb/.csv 等原始数据文件，也会列在“原始数据链接”里。正文里的侧栏、关注推荐、页脚导航会被自动剔除（剔除行数会说明），那些区块里的人名不是正文内容，不能当答案。",
   parameters: {
     type: "object",
     properties: {
@@ -1207,22 +1655,49 @@ export const webFetchTool: ToolDefinition = {
       `正文长度: ${page.chars} 字`,
     ].join("\n");
 
+    // 跳转壳：请求的是公告页，落到的是文档首页/模型介绍页时，正文再长也不是答案。
+    // 不擅自判失败（正常短链也会换地址），只把“落到了别的页面”讲清楚。
+    const redirectText = jumpNote(url, page.finalUrl) ?? "";
+
     const structureText = page.structure === undefined ? "" : renderStructure(page.structure);
     const itemCount = page.structure?.items.length ?? 0;
+    // 空壳页：正文只有一两百字、也没有列表条目。它既不是正文页也不是列表页，
+    // 模型以前会顺着这种壳页的 list2/list3 一路翻下去，翻十页还是同一套壳。
+    const shellText = page.chars < 400 && itemCount < 5
+      ? `空壳页提示: 本页正文只有 ${page.chars} 字、没抽出任何列表条目——多半是 JS 渲染壳、登录墙或栏目说明页。`
+        + "这不是能当证据的正文页：不要顺着它的 list2/list3/?page= 分页继续翻（同一套壳，换编号也一样），"
+        + "改抓检索结果里路径带年月日目录或文章编号的详情页。"
+      : "";
+    // 字段线索（日期/作者/来源/编号/播放量…）：精确值往往散落在正文和页脚里，
+    // 单独抽一段摆在正文前面，模型不用在几千字里翻，也不用拿摘要里的残缺字段硬凑
+    const fieldsText = fieldFacts(page.text);
     // 内嵌 JSON 里的字段（动态页的数据在这里）单独一段，别和正文混在一起
     const factsText = page.facts !== undefined && page.facts.length > 0
       ? `页面内嵌数据（ld+json / __NEXT_DATA__，按出现顺序）:\n${page.facts.join("\n")}`
       : "";
     // 图片清单：图表/截图里的数值只能靠看图，正文里没有；
-    // 但只有题目真的需要读图时才值得花一次视觉调用，所以这里只“列出来 + 怎么读”
+    // 但只有题目真的需要读图时才值得花一次视觉调用，所以这里只“列出来 + 怎么读”。
+    // 清单按“文件名/图注与题目是否对得上”排序后露前 8 张：长文章二三十张图，
+    // 只露页面开头那几张时，真正含数值的图模型根本看不到。
     const images = page.images ?? [];
+    // 相关性排序：有 focus（题目关键词）就按它排，没有就保持页面顺序
+    const rankedImages = focus.length > 0
+      ? rankImagesByRelevance(images.map((image) => image.url), focus, images.map((image) => imageLabel(image, page.title)))
+        .map((url) => images.find((image) => image.url === url) ?? null)
+        .filter((image): image is PageImage => image !== null)
+      : images;
+    const contentImages = images.filter((image) => image.inContent === true);
     const imagesText = images.length > 0
       ? [
-        `页面图片（${images.length} 张，可能是图表/截图/示意图）:`,
-        ...images.slice(0, 6).map((image, index) =>
-          `· [${index + 1}] ${image.alt.length > 0 ? `${image.alt} | ` : ""}${image.url}`),
-        "如果题目问的是“图中/曲线上的数值、哪几个点更高”这类需要看图才能回答的问题，正文里通常没有这些数值：请用 read_chart 工具读取上面这些图片。",
+        `页面图片（共 ${images.length} 张候选，下面按“和题目相关”排序露前 ${Math.min(rankedImages.length, 8)} 张；标「正文配图」的是正文里嵌的图，榜单/名单/截图通常就在这类图里）:`,
+        ...rankedImages.slice(0, 8).map((image, index) =>
+          `· [${index + 1}] ${image.inContent === true ? "正文配图 | " : ""}${imageLabel(image, page.title).length > 0 ? `${imageLabel(image, page.title)} | ` : ""}${image.url}`),
+        "如果题目问的是“图中/曲线上的数值、哪几个点更高”或“榜单/名单里第几名是谁”，正文里通常没有这些内容：请用 read_chart 工具读取上面这些图片（排在前面的就是最像题目要的那张）。",
       ].join("\n")
+      : "";
+    // 侧栏剔除提示：明确告诉模型“刚才那些推荐位的人名不是正文”，避免它再从记忆里捡回来
+    const strippedText = (page.strippedLines ?? 0) > 0
+      ? `已剔除 ${page.strippedLines} 行页面侧栏/推荐区（那里的账号名、推荐用户、页脚导航都不是正文，不能当成答案）`
       : "";
     // 原始数据文件：图表一般由 notebook/CSV 生成，读数据比读图更硬
     const dataLinks = page.dataLinks ?? [];
@@ -1239,7 +1714,7 @@ export const webFetchTool: ToolDefinition = {
         ? focusExcerpt(focus, page.text, bodyLimit)
         : `${page.text.slice(0, bodyLimit)}\n…（正文已截断，共 ${page.chars} 字）`)
       : page.text;
-    const text = [header, structureText, factsText, imagesText, dataText, `正文:\n${body}`]
+    const text = [header, redirectText, shellText, strippedText, structureText, factsText, fieldsText, imagesText, dataText, `正文:\n${body}`]
       .filter((block) => block.length > 0)
       .join("\n\n");
 
@@ -1256,14 +1731,22 @@ export const webFetchTool: ToolDefinition = {
         ok: true,
         status: page.status,
         chars: page.chars,
+        // 原始 HTML 字节数：Agent 用它和 chars 的比例识别“反爬壳页”
+        bytes: page.htmlBytes ?? 0,
         via: page.via,
+        redirected: page.finalUrl !== url,
         items: itemCount,
+        // 栏目标签数：Agent 据此判断“这是站点导航页，该走栏目而不是翻分页”
+        sections: page.structure?.sections.length ?? 0,
         nextPage: page.structure?.nextPage ?? null,
         images: images.length,
         // 只给 Agent 用：图表题据此自动发起一次视觉读数，不必等模型自己想起来
         chartImages: images.map((image) => image.url),
-        // 与 chartImages 一一对应的图注：读图前先用它排序，避免把“学习率曲线”当成“准确率曲线”
-        chartImageAlts: images.map((image) => image.alt),
+        // 正文配图（榜单/名单截图就在这类图里）：读图时优先读它们
+        contentImages: contentImages.map((image) => image.url),
+        // 与 chartImages 一一对应的图注：读图前先用它排序，避免把“学习率曲线”当成“准确率曲线”。
+        // 用 imageLabel 而不是裸 alt：把“整篇标题式 alt”过滤掉，否则错图会被排到第一位。
+        chartImageAlts: images.map((image) => imageLabel(image, page.title)),
         dataLinks: dataLinks.map((link) => link.url),
       },
     };

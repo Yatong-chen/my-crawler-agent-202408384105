@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config as loadEnv } from "dotenv";
-import { MinimalAgent } from "./core/agent.ts";
+import { CHART_QUESTION, MinimalAgent } from "./core/agent.ts";
 import { isNonAnswer } from "./core/answer.ts";
 import { hasImageAttachments } from "./core/attachment.ts";
 import { stripToolCallMarkup } from "./core/dsml.ts";
@@ -72,18 +72,29 @@ function parseArgs(argv: string[]): RunnerArgs {
 const args = parseArgs(process.argv.slice(2));
 const startAt = Date.now();
 /**
- * 单题预算，按题型分两档：
+ * 单题预算，按题型分三档：
  *
  * - 带图片的题：平台的启动预检（image-001）给的是 60s 硬上限，超时直接终止、整轮跑不起来，
  *   所以压到 44s（进程整体约 48~50s，留安全余量）。
- * - 纯文本题：平台单题上限 180s，但实测把预算从 36s 放到 100s 并没有多对一题——
- *   多出来的时间全花在“检索被拦→换词再搜”的循环里。现在给 65s（轮内取证到 ~56s），
- *   既留出读正文/翻页的余量，又把整轮时长压回 16 分钟上下。
+ * - 图表题（题干要逐点读图表/曲线高低）：答案只在像素里，得先抓页面、再读整图、
+ *   必要时切块复核，2~4 次视觉调用每次 3~15s，48s 档根本不够——实测就是
+ *   “抓对了页面、也认对了图，但读数还没回来就到点收口”。
+ *   平台文本题上限 180s，这里给 110s（含 12s 收尾余量，总时长仍压在 130s 内）。
+ * - 其余纯文本题：实测把预算从 36s 放到 100s 并没有多对一题——多出来的时间全花在
+ *   “检索被拦→换词再搜”的循环里。给 58s，既留出读正文/翻页的余量，又把整轮时长压回 16 分钟上下。
  */
 const hasImage = hasImageAttachments(args.prompt);
+const chartLike = !hasImage && CHART_QUESTION.test(args.prompt);
 const budgetMs = hasImage
   ? clamp(Number(process.env.AGENT_BUDGET_MS ?? 44_000), 12_000, 52_000)
-  : clamp(Number(process.env.AGENT_BUDGET_MS ?? 65_000), 12_000, 150_000);
+  : clamp(Number(process.env.AGENT_BUDGET_MS ?? (chartLike ? 110_000 : 58_000)), 12_000, 150_000);
+/**
+ * 平台比我们配的预算更早掐断：6 道题的原始 trace 里，进程在 43s / 52s / 55s / 56s / 62s 就没了，
+ * 工具调用发出去了、结果永远收不到，Trace 里就是“未收到工具结果”+ 零分。
+ * 所以真正交给 Agent 的预算要提前一截，保证 <hb_result> 一定在平台超时之前打出来。
+ */
+const platformMarginMs = hasImage ? 6_000 : chartLike ? 12_000 : 10_000;
+const agentBudgetMs = Math.max(10_000, budgetMs - platformMarginMs);
 const tracePath = path.resolve(process.env.HB_TRACE_PATH ?? "agent_trace.jsonl");
 const trace = new TraceRecorder(tracePath);
 const answerPath = path.resolve("answer.txt");
@@ -177,11 +188,11 @@ setTimeout(() => {
   log("[runner] 触发硬超时看门狗");
   diagnostics.phase = "watchdog";
   diagnostics.notes.push("触发硬超时看门狗，按已有材料收口");
-  diagnostics.elapsedMs = budgetMs + 4_000;
+  diagnostics.elapsedMs = agentBudgetMs + 1_000;
   // 看门狗只负责“别被平台杀掉”，答案尽量用已经拿到的最可信候选，而不是致歉文本
   const rescued = currentAnswer.trim().length > 0 ? currentAnswer : (agent?.literalAnswer() ?? "");
   finalize(rescued.length > 0 ? rescued : "无法确定");
-}, budgetMs + 4_000);
+}, agentBudgetMs + 1_000);
 // 注意：这里不能 unref()，否则事件循环可能在 finalize 之前收摊（exit code 13 就是这么来的）
 
 /**
@@ -212,8 +223,8 @@ async function main(): Promise<void> {
 
   const config = resolveLlmConfig({ baseUrl: args.baseUrl, apiKey: args.apiKey, model: args.model });
   diagnostics.model = config.model;
-  diagnostics.budgetMs = budgetMs;
-  log(`[runner] model=${config.model} budget=${budgetMs}ms`);
+  diagnostics.budgetMs = agentBudgetMs;
+  log(`[runner] model=${config.model} budget=${agentBudgetMs}ms（平台预算 ${budgetMs}ms，预留 ${platformMarginMs}ms 收尾）`);
 
   if (!config.apiKey) {
     finalize("缺少 API Key：请通过 --key 或 DEEPSEEK_API_KEY 提供。");
@@ -225,7 +236,7 @@ async function main(): Promise<void> {
   for (const tool of createTools(llm)) agent.registerTool(tool);
 
   try {
-    const result = await agent.run(args.prompt, { budgetMs });
+    const result = await agent.run(args.prompt, { budgetMs: agentBudgetMs });
     currentAnswer = result.answer;
     log(`[runner] 完成 ${result.elapsedMs}ms · 模型轮次 ${result.steps} · 工具 ${result.toolCalls} 次 · 来源 ${result.citations.length} 条`);
     log(`[runner] ${firecrawlSummary()} · ${visionSummary()}`);

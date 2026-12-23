@@ -30,3 +30,8 @@ harness-bench
 .vscode/
 # 每题诊断（运行时生成，不入库）
 agent_diagnostics.json
+
+# 本地备份与阶段性补丁（工作副本，不入库）
+*.bak*
+.bak*/
+*.patch

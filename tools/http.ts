@@ -44,6 +44,74 @@ export function browserHeaders(extra: Readonly<Record<string, string>> = {}): Re
   };
 }
 
+/**
+ * 登录态注入。
+ *
+ * 知乎、微博、抖音这类站点匿名抓只会拿到验证码页或一份“每个地址都一样的壳页”，
+ * 正文、主页字段全在登录态里。本机没有浏览器 Cookie 时抓不到就是抓不到，
+ * 所以留一个口子：把已登录浏览器的 Cookie 放进 .env 的 FETCH_COOKIES，
+ * 形如 {"weibo.com":"SUB=xxx","douyin.com":"sessionid=yyy; ttwid=zzz"}，
+ * 键是域名后缀（最长后缀优先），值原样塞进 Cookie 头。
+ *
+ * 只按域名匹配，不认站点结构：配了哪个域名就对哪个域名生效，没配的站点行为不变。
+ */
+const cookieCache: { map: Record<string, string> | null } = { map: null };
+
+function cookieMap(): Record<string, string> {
+  if (cookieCache.map !== null) return cookieCache.map;
+  const map: Record<string, string> = {};
+  const raw = (process.env.FETCH_COOKIES ?? "").trim();
+  if (raw.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [domain, value] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof value === "string" && value.trim().length > 0) {
+            map[domain.trim().toLowerCase().replace(/^\./, "")] = value.trim();
+          }
+        }
+      }
+    } catch {
+      // 格式写错就当没配：不要因为一个环境变量把整次运行搞挂
+    }
+  }
+  cookieCache.map = map;
+  return map;
+}
+
+/** 取这个 URL 该带的 Cookie（没有配置就返回 null）。 */
+export function cookieHeaderFor(url: string): string | null {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const map = cookieMap();
+  let best: string | null = null;
+  let bestLength = -1;
+  for (const [domain, value] of Object.entries(map)) {
+    if (host === domain || host.endsWith(`.${domain}`)) {
+      if (domain.length > bestLength) {
+        best = value;
+        bestLength = domain.length;
+      }
+    }
+  }
+  return best;
+}
+
+/** 统一组装请求头：调用方给了头就用它的，再补一个匹配到的 Cookie。 */
+function headersFor(url: string, options: RequestOptions): Record<string, string> {
+  const base = options.headers ?? browserHeaders(
+    options.userAgent === undefined ? {} : { "User-Agent": options.userAgent },
+  );
+  const cookie = cookieHeaderFor(url);
+  if (cookie === null) return { ...base };
+  const hasCookie = Object.keys(base).some((name) => name.toLowerCase() === "cookie");
+  return hasCookie ? { ...base } : { ...base, Cookie: cookie };
+}
+
 /** 发起一次 GET 请求并解码成文本；HTTP 状态码交给调用方判断。 */
 export async function requestText(url: string, options: RequestOptions = {}): Promise<HttpTextResult> {
   const timeoutMs = options.timeoutMs ?? 10_000;
@@ -55,9 +123,7 @@ export async function requestText(url: string, options: RequestOptions = {}): Pr
   try {
     const response = await fetch(url, {
       redirect: "follow",
-      headers: options.headers ?? browserHeaders(
-        options.userAgent === undefined ? {} : { "User-Agent": options.userAgent },
-      ),
+      headers: headersFor(url, options),
       signal: controller.signal,
     });
 
@@ -99,9 +165,7 @@ export async function requestBinary(url: string, options: RequestOptions = {}): 
   try {
     const response = await fetch(url, {
       redirect: "follow",
-      headers: options.headers ?? browserHeaders(
-        options.userAgent === undefined ? {} : { "User-Agent": options.userAgent },
-      ),
+      headers: headersFor(url, options),
       signal: controller.signal,
     });
 
@@ -153,12 +217,26 @@ export function hostOf(url: string): string | null {
   }
 }
 
-/** 从文本里粗略提取发布日期，例如 2026年12月9日 / 2026-12-09。 */
+/**
+ * 从文本里粗略提取发布日期，例如 2026年12月9日 / 2026-12-09 / 25-9-4 22:00。
+ * 最后一种两位年份的写法是微博/论坛正文里的常见格式；
+ * 之前只认四位年份，微博页的“发布时间”一律变成“未知”，模型就看不出那是去年的帖子。
+ */
 export function dateFrom(text: string): string | null {
   const match = /(20\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/.exec(text);
-  if (match === null) return null;
-  const [, year, month, day] = match;
-  return `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  if (match !== null) {
+    const [, year, month, day] = match;
+    return `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  }
+  // 两位年份 + 月日 + 时间：25-9-4 22:00 / 25/09/04 22:00
+  const short = /(?:^|[\s（(【\[])(\d{2})\s*[-/]\s*(\d{1,2})\s*[-/]\s*(\d{1,2})\s*(?:\d{1,2}:\d{2})?/.exec(text);
+  if (short === null) return null;
+  const year = Number(short[1]);
+  const month = Number(short[2]);
+  const day = Number(short[3]);
+  // 只在像“20xx 年”的范围内接受，避免把电话、编号当成日期
+  if (year < 20 || year > 45 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return `20${String(year)}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
 /** 补全协议，过滤掉 javascript: / mailto: 之类不可抓取的地址。 */
