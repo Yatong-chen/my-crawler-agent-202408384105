@@ -1225,6 +1225,12 @@ export class MinimalAgent {
     // 模型自己交了“无法确认/未知”时，先把本轮前面已经给出过的具体答案捡回来：
     // “前面答了、最后反悔”是零分里最亏的一种——判分只看这一行字符串。
     // 但这是“模型自己说不确定”时的挽救，不是给“验收判为无出处”开的后门。
+    // 链接类答案先过形态校验：截断的跳转前缀在账本里“有出处”，但点开是废的
+    if (this.isUnusableLink(answer)) {
+      notes.push("答案形如链接但不完整或只是跳转壳，已按无法确认处理");
+      answer = "无法确认";
+    }
+
     if (!vetoed) vetoed = evidenceVeto();
     if (isNonAnswer(answer) && this.bestDraft.length > 0 && !vetoed) {
       answer = this.shapeAnswer(this.bestDraft, cleanQuery);
@@ -1706,6 +1712,27 @@ export class MinimalAgent {
    * 实测一道三人题把十次额度全花在重复搜同一个人身上，最后只答出一个人。
    * 判据只取检索式里的字段词和主体指纹，不认答案，也不维护人名名单。
    */
+  /**
+   * 链接类答案的形态校验。
+   *
+   * 实测交出过 “https://www.baidu.com/link” 这种被截断的跳转前缀：它确实在材料里出现过
+   * （账本记的就是这条 URL），字符串核验直接放行，可用户点开是废的。
+   * 判据与题目无关：形如 URL 就必须能解析、host 非空、且不是搜索引擎的跳转壳。
+   */
+  private isUnusableLink(answer: string): boolean {
+    const trimmed = answer.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return false;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return true;
+    }
+    if (parsed.hostname.length === 0) return true;
+    if (/\/link\b|\/url\b|\/redirect\b/i.test(parsed.pathname) && parsed.search.length > 0) return true;
+    return false;
+  }
+
   private duplicateField(query: string): string | null {
     const fieldPattern = /学历|任职|职位|职称|年龄|身高|籍贯|出生|所在地|职业|毕业|院校|专业|粉丝|面积|年份|价格|数量|收入/g;
     const generic = /官网|简介|百科|资料|介绍|是谁|多少|信息|个人|主页|老师|教师|学校|大学|学院|新闻|视频|抖音|微博/g;
