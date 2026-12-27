@@ -23,6 +23,30 @@ function normalize(value: string): string {
     .replace(/[，。、；：！？“”‘’（）()【】\[\]《》<>·—–\-,.;:!?'"`|/\\_*#~]/g, "");
 }
 
+/**
+ * 文本里的数字 token（允许千分位与小数）。
+ *
+ * 数字必须整段取出来比较，这是“26 不是 0.26 的出处”的根据：
+ * 子串判法把 `0.26` 里那两位认成 26，也把 `1044` 里的后两位认成 44，凭空给出处。
+ */
+const NUMBER_TOKEN = /-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?/g;
+
+/** 数字 token → 可比较的数值（去千分位；573.30 与 573.3 视为同一个数）。 */
+function numberOf(token: string): number | null {
+  const value = Number(token.replace(/,/g, ""));
+  return Number.isFinite(value) ? value : null;
+}
+
+/** 一段文字里出现过的所有数值。 */
+function numbersIn(text: string): Set<number> {
+  const found = new Set<number>();
+  for (const match of text.matchAll(NUMBER_TOKEN)) {
+    const value = numberOf(match[0]);
+    if (value !== null) found.add(value);
+  }
+  return found;
+}
+
 export class EvidenceLedger {
   private readonly entries: LedgerEntry[] = [];
   /** 归一化后的正文，按条缓存，避免每核对一行都重算一遍几十 KB 字符串。 */
@@ -82,6 +106,27 @@ export class EvidenceLedger {
     for (let i = 0; i < this.entries.length; i += 1) {
       if (this.entries[i].kind === "search") continue;
       if (this.normalized[i].includes(needle)) return this.entries[i];
+    }
+    return null;
+  }
+
+  /**
+   * 数字型答案的出处：按“数值相等”判，而不是按子串撞。
+   *
+   * 数据是怎么来的：11 条数字答案的轨迹里，只有 1 条是“材料里到处是这两个字、但都不是这个数”——
+   * 答案 44 在材料里的 92 次出现全嵌在别的数里（页码、日期、编号），真出处其实没有。
+   * 这就是子串判法的硬伤：`0.26` 给 26 当出处、`1044` 给 44 当出处。
+   *
+   * 另一头也不能只会放行“一模一样的写法”：材料写 `573.30`、答案写 `573.3`，
+   * 材料写 `1,234`、答案写 `1234`，都是同一个数，按字符串比反而判成没出处。
+   * 所以这里只比数值。数值不同就是不同的数：0.26 不能给 26 当出处。
+   */
+  supportsNumberFromPage(values: readonly number[]): LedgerEntry | null {
+    if (values.length === 0) return null;
+    for (let i = 0; i < this.entries.length; i += 1) {
+      if (this.entries[i].kind === "search") continue;
+      const found = numbersIn(this.entries[i].text);
+      if (values.every((value) => found.has(value))) return this.entries[i];
     }
     return null;
   }

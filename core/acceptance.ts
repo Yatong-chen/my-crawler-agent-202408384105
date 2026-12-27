@@ -58,6 +58,25 @@ function isHeaderRow(row: readonly string[], contract: TaskContract): boolean {
   return hits.length >= Math.max(2, Math.ceil(contract.columns.length / 2));
 }
 
+/** 数字答案后面允许跟的单位/量词：判“这一行是不是一个数”时先剥掉它们。 */
+const NUMERIC_UNITS = "年月日号条人个次元块美元%％亿万千百倍分秒岁项名位户件台辆架艘吨公斤克米升度摄氏";
+
+/**
+ * 把“纯数值型答案”解析成数值（26 / 0.26 / 3% / 1,234.5 / 573.3亿美元）。
+ *
+ * 只认“整行就是一个数（可带单位）”的答案：题面要一个数，出处就该是同值的那个数。
+ * 区间、日期段（2024-08-01）、换算写法（3.2×10^4）解析不出单值，继续走子串窗口判。
+ */
+function numericAnswerValues(value: string): number[] {
+  const plain = value.replace(/[¥$€£~\s]/g, "").replace(/,/g, "").replace(/[%％]/g, "");
+  const tokens = plain.match(/-?\d+(?:\.\d+)?/g) ?? [];
+  if (tokens.length !== 1) return [];
+  const rest = plain.replace(/-?\d+(?:\.\d+)?/g, "");
+  if (!new RegExp(`^[${NUMERIC_UNITS}]*$`).test(rest)) return [];
+  const parsed = Number(tokens[0]);
+  return Number.isFinite(parsed) ? [parsed] : [];
+}
+
 export function accept(answer: string, contract: TaskContract, ledger: EvidenceLedger): Acceptance {
   const issues = [...validateAnswer(answer, contract)];
   const rows = rowsOf(answer);
@@ -99,9 +118,26 @@ export function accept(answer: string, contract: TaskContract, ledger: EvidenceL
     // 出处只认正文页：检索摘要能挑 URL，但它自己不是证据（摘要里有、正文没打开＝没有）。
     // 短答案（“历史”“四川”“3%”）以前直接免检：2 字够不着 4 字门槛，摘要凑出来也能过。
     // 现在正文类核验降到 2 字——单字仍豁免（“是/无”到处都能撞上），两字以上必须在打开过的正文里出现。
-    let anchored = probe.length > 0 && ledger.supportsFromPage(probe, 2) !== null;
-    for (let start = 1; !anchored && start + window <= probe.length; start += 1) {
-      anchored = ledger.supportsFromPage(probe.slice(start, start + window), 2) !== null;
+    /**
+     * 纯数值型答案改走数值核验：答案 26 与材料里的 0.26 是两个数，
+     * 子串窗口会把后者当前者的出处；反过来 573.3 与 573.30 是同一个数，子串又判不出。
+     * 数值题不退回子串判法——否则等于没改。
+     */
+    const numeric = numericAnswerValues(firstLine);
+    let anchored = false;
+    if (numeric.length > 0) {
+      /**
+       * 百分数写成小数是同一个值：材料 `0.03`、答案 `3%`。
+       * 这条后门只给“答案自己带 %”的情况开——反方向（答案 26、材料 0.26）正是要拦的假出处。
+       */
+      const variants: number[][] = [numeric];
+      if (/[%％]/.test(firstLine)) variants.push(numeric.map((value) => value / 100));
+      anchored = variants.some((values) => ledger.supportsNumberFromPage(values) !== null);
+    } else {
+      anchored = probe.length > 0 && ledger.supportsFromPage(probe, 2) !== null;
+      for (let start = 1; !anchored && start + window <= probe.length; start += 1) {
+        anchored = ledger.supportsFromPage(probe.slice(start, start + window), 2) !== null;
+      }
     }
     if (probe.length >= 2 && !anchored) {
       issues.push({
