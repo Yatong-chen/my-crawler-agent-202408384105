@@ -315,6 +315,78 @@ export interface FetchOptions {
 }
 
 /** 抓取单个页面。失败时返回 ok=false 和可读的原因，不抛异常。 */
+/**
+ * 搜索引擎的跳转链接：百度 /link?url=、360 /link?m=、Google /url?q= 这类。
+ * 它们自己没有正文，原样抓下来只有几百字符的空壳页——实测一道三人信息题里 4 次抓取
+ * 全折在这上面，账本上一条正文都没落下。判据只看“路径像跳转 + 带目标参数”，
+ * 不认具体站点，换一家引擎照样成立。
+ */
+function isEngineRedirectLink(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (!/\/link\b|\/url\b|\/redirect\b/i.test(parsed.pathname)) return false;
+  for (const key of ["url", "q", "u", "m", "target"]) {
+    const value = parsed.searchParams.get(key);
+    if (value !== null && value.length > 8) return true;
+  }
+  return false;
+}
+
+/** 把跳转链接换出真实地址：参数是明文就直接用，是编码串就跟着重定向走一步、再读页面里的跳转语句。 */
+async function resolveEngineRedirectLink(
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    const parsed = new URL(url);
+    for (const key of ["url", "q", "u", "target"]) {
+      const raw = parsed.searchParams.get(key);
+      if (raw === null) continue;
+      let value = raw;
+      if (!/^https?:\/\//i.test(value)) {
+        try {
+          value = decodeURIComponent(raw);
+        } catch {
+          value = raw;
+        }
+      }
+      if (/^https?:\/\//i.test(value)) return value;
+    }
+  } catch {
+    // 参数不合法就走下面的重定向探测
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 8000));
+  try {
+    const response = await fetch(url, { redirect: "manual", signal: signal ?? controller.signal });
+    const location = response.headers.get("location");
+    if (location !== null && /^https?:\/\//i.test(location)) return location;
+    if (response.status >= 300 && response.status < 400) return null;
+    const body = await response.text();
+    const patterns = [
+      /URL='([^']+)'/i,
+      /location\.replace\(["']([^"']+)["']\)/i,
+      /location\.href\s*=\s*["']([^"']+)["']/i,
+      /http-equiv=["']?refresh["']?[^>]*url=([^"'>\s]+)/i,
+    ];
+    for (const pattern of patterns) {
+      const matched = pattern.exec(body);
+      if (matched && /^https?:\/\//i.test(matched[1])) return matched[1].replace(/&amp;/g, "&");
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Promise<FetchOutcome> {
   let url = normalizeUrl(rawUrl);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -322,6 +394,12 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
 
   if (url === null) {
     return emptyOutcome(rawUrl, "URL 不合法，只支持 http/https");
+  }
+
+  // 搜索引擎跳转链接先换出真实地址：不然抓到的永远是那个空壳跳转页
+  if (isEngineRedirectLink(url)) {
+    const resolved = await resolveEngineRedirectLink(url, timeoutMs, options.signal);
+    if (resolved !== null) url = resolved;
   }
 
   // 分享短链先解开：它自己没正文，跳转目标里才有 sec_uid / 真实页面
