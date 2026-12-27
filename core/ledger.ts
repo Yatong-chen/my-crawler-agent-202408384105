@@ -70,6 +70,23 @@ export class EvidenceLedger {
   }
 
   /**
+   * 只认“打开过的正文”里的出处。
+   *
+   * 检索摘要的作用是挑 URL，不是当事实来源：摘要里出现过的词，题面上往往也有，
+   * 但页面一次都没打开过。实测过这种假答案——正文两条通道全被拒，模型从摘要里凑了
+   * “历史”交卷，字符串核验照样通过。所以正文类证据（page/table/vision）才作数。
+   */
+  supportsFromPage(value: string, minLen = 4): LedgerEntry | null {
+    const needle = normalize(value);
+    if (needle.length < minLen) return null;
+    for (let i = 0; i < this.entries.length; i += 1) {
+      if (this.entries[i].kind === "search") continue;
+      if (this.normalized[i].includes(needle)) return this.entries[i];
+    }
+    return null;
+  }
+
+  /**
    * 一张表/一份清单里，有多少行的“名称列”在账本里找不到。
    * 名称列取该行第一个含字母或汉字的格子：数字、年份、面积这类格子到处都能撞上，不适合当键。
    */

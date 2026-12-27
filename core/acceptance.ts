@@ -96,11 +96,14 @@ export function accept(answer: string, contract: TaskContract, ledger: EvidenceL
     const firstLine = answer.split(/[；;。\n]+/).map((part) => part.trim()).find((part) => part.length >= 2) ?? answer.trim();
     const probe = firstLine.replace(/\s+/g, " ").slice(0, 80);
     const window = Math.min(probe.length, Math.max(3, Math.ceil(probe.length * 0.6)));
-    let anchored = probe.length > 0 && ledger.supports(probe);
+    // 出处只认正文页：检索摘要能挑 URL，但它自己不是证据（摘要里有、正文没打开＝没有）。
+    // 短答案（“历史”“四川”“3%”）以前直接免检：2 字够不着 4 字门槛，摘要凑出来也能过。
+    // 现在正文类核验降到 2 字——单字仍豁免（“是/无”到处都能撞上），两字以上必须在打开过的正文里出现。
+    let anchored = probe.length > 0 && ledger.supportsFromPage(probe, 2) !== null;
     for (let start = 1; !anchored && start + window <= probe.length; start += 1) {
-      anchored = ledger.supports(probe.slice(start, start + window));
+      anchored = ledger.supportsFromPage(probe.slice(start, start + window), 2) !== null;
     }
-    if (probe.length >= 4 && !anchored) {
+    if (probe.length >= 2 && !anchored) {
       issues.push({
         code: "unsupported-answer",
         detail: "答案这句话在已抓到的材料里找不到出处（多半是凭印象写的）：先打开含它的页面核对；核不到就写“无法确认”",
