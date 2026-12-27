@@ -39,6 +39,15 @@ export interface TaskContract {
    * 所以契约要把“排序取第 1”这件事显式标出来，落笔时不能退化成概括。
    */
   readonly wantsTop?: boolean;
+  /**
+   * 题面要的是“文件本身”的地址（图片/动图/视频/音频的直链），不是介绍这一页的网页。
+   *
+   * 和 wantsTop 同一类：从题面措辞里读出来的输出要求，下面所有环节只读它。
+   * 拿到它之后，落笔要写文件直链，交卷要拦“拿网页地址顶替”的答案。
+   */
+  readonly wantsMedia?: boolean;
+  /** 题面点名要的媒体类型（gif/动图 → animated，视频 → video）；没点名就是 undefined。 */
+  readonly mediaKind?: "animated" | "video";
 }
 
 /** 输出基数的线索词：只说“要一条还是很多条”，不涉及任何主题。 */
@@ -173,7 +182,34 @@ export function readContract(question: string, options: { hasImage?: boolean } =
     language: readLanguage(question),
     needs,
     wantsTop: readWantsTop(question),
+    wantsMedia: readWantsMedia(question),
+    mediaKind: readMediaKind(question) ?? undefined,
   };
+}
+
+/**
+ * 题面点名的媒体类型。
+ *
+ * 只读题面用词：写“gif/动图/动态图”就是要会动的，写“视频/mp4”就是要片子。
+ * 按扩展名判类型是通用做法——一条 .jpg 缩略图冒充“gif 图”，点开就不是那张动图。
+ */
+function readMediaKind(question: string): "animated" | "video" | null {
+  if (/(?:gif|动图|动态图|会动的图|动图表情)/i.test(question)) return "animated";
+  if (/(?:视频|短片|录屏|mp4|webm|录像)/i.test(question)) return "video";
+  return null;
+}
+
+/**
+ * 题面要的是不是“文件本身”的地址。
+ *
+ * 只看题面自己的措辞：一处说要链接/地址/直链/下载，另一处点名要的是图/动图/gif/视频/壁纸
+ * 这类文件型媒体。两句都在才成立——“年报的下载地址”是文件（PDF）但不属于这里的媒体范畴，
+ * 由 web_fetch 的 PDF 通道处理；反过来“看这张图里写了什么”没有链接诉求，也不算。
+ */
+function readWantsMedia(question: string): boolean {
+  const wantsLink = /(?:链接|地址|直链|网址|url|link|下载)/i.test(question);
+  const mediaNoun = /(?:gif|apng|动图|图片|图像|图链接|图地址|照片|壁纸|表情包|截图|原图|封面图|视频|短片|音频|mp3|mp4|webm)/i;
+  return wantsLink && mediaNoun.test(question);
 }
 
 /**
@@ -236,7 +272,10 @@ export function answerReserveMs(contract: TaskContract): number {
 
 /** 把契约渲染成系统提示里的一段：格式要求由题面解析结果生成，不是另写一套死提示词。 */
 export function contractInstructions(contract: TaskContract): string {
-  if (contract.shape === "value") return "";
+  if (contract.shape === "value") {
+    if (contract.wantsMedia === true) return MEDIA_LINK_INSTRUCTIONS;
+    return "";
+  }
   const lines: string[] = [
     "输出契约（由题面解析得到，逐条执行）：",
     "- 形状：一条目一行，不要写成一段话；第一条就是数据，前面不要“以下是……”。",
@@ -269,6 +308,23 @@ export function contractInstructions(contract: TaskContract): string {
   return lines.join("\n");
 }
 
+/**
+ * 题面要文件直链时的落笔要求：只写文件地址本身。
+ * 这条不是“某类题的提示词”，而是契约（wantsMedia）的渲染结果。
+ */
+const MEDIA_LINK_INSTRUCTIONS = [
+  "输出契约（由题面解析得到，逐条执行）：",
+  "- 题面要的是文件本身（图片/动图/视频）的地址：答案只写那一条文件直链（http… 结尾是 .gif/.jpg/.mp4 这种），不要写介绍页的网页地址，不要写 Markdown 图片语法，也不要附解释。",
+  "- 文件直链在 web_fetch 返回的“页面图片/媒体直链”一段里；题面点名的是“动图/gif”，就挑那一段里标着「动图」「视频」的那条，别拿静态图或网页顶替。",
+  "- 扩展名要和题面一致：要 gif/动图就只交 .gif/.apng，要视频就只交 .mp4/.webm；这一页没有对得上的，就换一页找，别用 .jpg 缩略图充数。",
+  "- 挑哪一条要能对上题面的词：页面里若有小标题/图注说明这张图是什么（比如各版本的名字），按它来选；对不上就换一条，实在没有就写“无法确认”。",
+].join("\n");
+
+/** 文件型媒体的扩展名：用来判“这行答案是不是一条能直接打开的文件直链”。 */
+const MEDIA_FILE_EXT = /\.(gif|apng|png|jpe?g|webp|avif|bmp|tiff?|mp4|webm|mov|m4v|mkv|mp3|m4a|ogg|wav)(?:$|[?#])/i;
+const ANIMATED_FILE_EXT = /\.(gif|apng)(?:$|[?#])/i;
+const VIDEO_FILE_EXT = /\.(mp4|webm|mov|m4v|mkv|m3u8)(?:$|[?#])/i;
+
 export interface ContractIssue {
   readonly code: string;
   readonly detail: string;
@@ -300,6 +356,33 @@ function tableRows(answer: string): string[][] {
  */
 export function validateAnswer(answer: string, contract: TaskContract): ContractIssue[] {
   const issues: ContractIssue[] = [];
+  /**
+   * 题面要的是文件本身，交上来的却是网页地址：形状不对，但还能补。
+   * 判据只看“这行是不是文件型地址”，与站点无关；没有链接（写的是“无法确认”）就不判。
+   */
+  if (contract.wantsMedia === true) {
+    const link = /https?:\/\/[^\s，。；、)）"'<>]+/.exec(answer)?.[0] ?? "";
+    const path = link.length > 0 && !MEDIA_FILE_EXT.test(link) ? link.slice(0, 70) : "";
+    if (path.length > 0) {
+      issues.push({
+        code: "not-media-file",
+        detail: `题面要的是图片/动图/视频文件本身，而这行写的是网页地址（${path}）：改成“页面图片/媒体直链”里那条文件 URL（.gif/.jpg/.mp4 这种），不要用页面地址顶替`,
+      });
+    }
+    /**
+     * 类型也要对上：题面写“gif/动图”却交了 .jpg，点开是一张静态图；
+     * 写“视频”却交了 .gif，同样不是题面要的东西。判据只有扩展名，不看站点。
+     */
+    if (contract.mediaKind !== undefined && path.length === 0 && link.length > 0) {
+      const wanted = contract.mediaKind === "animated" ? ANIMATED_FILE_EXT : VIDEO_FILE_EXT;
+      if (!wanted.test(link)) {
+        issues.push({
+          code: "media-kind-mismatch",
+          detail: `题面要的是${contract.mediaKind === "animated" ? "动图（gif）" : "视频"}，这行是 ${link.slice(-40)}：换那条扩展名对得上的直链（${contract.mediaKind === "animated" ? ".gif/.apng" : ".mp4/.webm"}），页面里没有就换一页找`,
+        });
+      }
+    }
+  }
   if (contract.shape === "value") return issues;
   let rows = tableRows(answer);
   // 没有明确列要求的清单（“列出全部影片”），答案就是一行一条，不必是表格

@@ -284,10 +284,15 @@ export interface FetchOutcome {
   readonly error?: string;
 }
 
-/** 网页里的一张图片。 */
+/** 媒体类型：静态图 / 动图 / 视频。题面要“gif 图链接”时，动图和视频才是候选。 */
+export type MediaKind = "image" | "animated" | "video";
+
+/** 网页里的一个媒体文件（图片、动图、视频）。 */
 export interface PageImage {
   readonly url: string;
   readonly alt: string;
+  /** 这个地址指向哪种文件；由扩展名判定，判定不了按静态图算。 */
+  readonly kind?: MediaKind;
   /**
    * 真图注：<figcaption> 或同容器里 class 含 caption 的兄弟节点。
    *
@@ -738,7 +743,7 @@ export function imagesFromMarkdown(markdown: string, baseUrl: string): PageImage
     if (IMAGE_NOISE.test(absolute) || /\.svg(?:$|[?#])/i.test(absolute)) continue;
     seen.add(absolute);
     // Markdown 正文里的图就是正文配图（Firecrawl 已经把页头/侧栏剔掉了）
-    result.push({ url: absolute, alt, width: null, height: null, inContent: true });
+    result.push({ url: absolute, alt, kind: mediaKindOf(absolute), width: null, height: null, inContent: true });
     if (result.length >= 8) break;
   }
   return result;
@@ -1341,7 +1346,86 @@ function uniqueMeta($: cheerio.CheerioAPI, names: readonly string[]): string[] {
  * 图表题的答案只看得到在这里：正文是文字，曲线上的数值只存在于图片像素里。
  */
 const IMAGE_NOISE = /(logo|favicon|icon|avatar|sprite|badge|qrcode|qr_?code|placeholder|spacer|blank|loading|spinner|emoji|button|share|wechat|weixin|weibo|douyin|arrow|yt3\.ggpht\.com|measurement|gen_204|beacon|analytic)/i;
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif)(?:$|[?#])/i;
+/**
+ * 文件型媒体的扩展名。
+ *
+ * 判“这是不是一条能直接打开的直链”只看扩展名，不看站点：题面要“gif 图链接”时，
+ * 回答 .html 的文章页没有意义——点开是人家的页面，不是那张图。
+ */
+const MEDIA_FILE_EXT = /\.(gif|apng|png|jpe?g|webp|avif|bmp|tiff?|mp4|webm|mov|m4v|mkv|mp3|m4a|ogg|wav)(?:$|[?#])/i;
+const VIDEO_FILE_EXT = /\.(mp4|webm|mov|m4v|mkv|m3u8)(?:$|[?#])/i;
+const ANIMATED_FILE_EXT = /\.(gif|apng)(?:$|[?#])/i;
+
+/** 按扩展名给媒体分类（判定不了就是静态图）。 */
+export function mediaKindOf(url: string): MediaKind {
+  if (VIDEO_FILE_EXT.test(url)) return "video";
+  if (ANIMATED_FILE_EXT.test(url)) return "animated";
+  return "image";
+}
+
+/**
+ * 懒加载属性。
+ *
+ * 真实地址常藏在 data-* 里，src 只是一张 grey.jpg 占位图。以前无条件先取 src，
+ * 结果一个 gif 合集页只认出 1 张图，另外 7 张全丢——模型只能拿文章页地址当答案。
+ * 这里把每个候选都拿出来打分（有媒体扩展名、不像占位图的分高），不认哪个属性名“应该”优先。
+ */
+const MEDIA_URL_ATTRS = ["data-original", "data-src", "data-lazy-src", "data-actualsrc", "data-lazy", "data-url", "src"] as const;
+
+/** 地址里出现这些词的多半是占位图/埋点，不是内容媒体。 */
+const PLACEHOLDER_URL = /(placeholder|spacer|blank|loading|lazy|transparent|pixel|1x1|grey|gray|noimage|no-image|empty)/i;
+
+/** 从同一元素的多个候选地址里挑最像“真文件”的那个；分数相同按属性顺序取前。 */
+function pickMediaUrl(candidates: readonly string[], baseUrl: string): string | null {
+  let best: string | null = null;
+  let bestScore = -1;
+  for (const candidate of candidates) {
+    const value = candidate.trim();
+    if (value.length === 0 || value.startsWith("data:")) continue;
+    let absolute = "";
+    try {
+      absolute = new URL(value, baseUrl).toString();
+    } catch {
+      continue;
+    }
+    if (!/^https?:/i.test(absolute)) continue;
+    let score = 0;
+    if (MEDIA_FILE_EXT.test(absolute)) score += 3;
+    if (!PLACEHOLDER_URL.test(absolute)) score += 1;
+    if (score > bestScore) {
+      bestScore = score;
+      best = value;
+    }
+  }
+  return best;
+}
+
+/**
+ * 媒体附近的说明文字：离它最近的一段短文字（标题、小标题、说明句）。
+ *
+ * 图注/alt 常是空的，gif 合集页把“AI狗熊版本 / AI奶娃版本”写在小标题里，
+ * 只有把这段贴到图片上，模型才分得出哪条直链是题面要的那个。
+ * 只收 2~40 字的短句，且跳过导航/按钮类文字，避免把栏目标签当成图注。
+ */
+const LABEL_NOISE = /^(首页|上一页|下一页|尾页|登录|注册|搜索|分享|收藏|评论|点赞|关注|更多|返回|版权|免责|广告)/;
+function nearbyLabel(node: cheerio.Cheerio<any>): string {
+  let current = node;
+  for (let hop = 0; hop < 4 && current.length > 0; hop += 1) {
+    let sibling = current.prev();
+    for (let step = 0; step < 3 && sibling.length > 0; step += 1) {
+      if (sibling.find("img, video, picture").length > 0) {
+        sibling = sibling.prev();
+        continue;
+      }
+      const text = cleanText(sibling.text()).replace(/[|｜·]+$/g, "").trim();
+      if (text.length >= 2 && text.length <= 40 && !LABEL_NOISE.test(text)) return text;
+      sibling = sibling.prev();
+    }
+    current = current.parent();
+  }
+  return "";
+}
+
 /**
  * 一页最多留几张候选图。
  * 原来是 8 张、按页面出现顺序截断：长文章（技术博客、图文教程）常有二三十张图，
@@ -1376,6 +1460,7 @@ export function collectImages($: cheerio.CheerioAPI, finalUrl: string): PageImag
       url: absolute,
       alt: alt.replace(/\s+/g, " ").trim().slice(0, 80),
       caption: caption.replace(/\s+/g, " ").trim().slice(0, 160),
+      kind: mediaKindOf(absolute),
       width,
       height,
       inContent,
@@ -1384,20 +1469,44 @@ export function collectImages($: cheerio.CheerioAPI, finalUrl: string): PageImag
 
   const og = $('meta[property="og:image"], meta[name="og:image"]').first().attr("content");
   if (typeof og === "string") push(og, $('meta[property="og:title"]').attr("content") ?? "文章主图", null, null, true);
+  // 页面自报的其它媒体地址：社交卡片的视频、站点声明的图片，都是现成的直链
+  for (const [selector, label] of [
+    ['meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]', "页面主视频"],
+    ['meta[property="twitter:image"], meta[name="twitter:image"], link[rel="image_src"]', "页面主图"],
+  ] as const) {
+    $(selector).each((_, element) => {
+      const content = ($(element).attr("content") ?? $(element).attr("href") ?? "").trim();
+      if (content.length > 0) push(content, label, null, null, true);
+    });
+  }
 
   $("img").each((_, element) => {
     const node = $(element);
-    // 懒加载图片的真实地址常在 data-* 里，src 只是占位图
-    const src = node.attr("src") ?? node.attr("data-src") ?? node.attr("data-original")
-      ?? node.attr("data-lazy-src") ?? node.attr("data-lazy") ?? node.attr("data-actualsrc") ?? "";
-    if (src.length === 0) return;
+    // 真实地址可能写在 data-* 里（src 只是 grey.jpg 占位图），也可能在 srcset 里：
+    // 全部摊开打分后取最像真文件的那个，而不是“谁排在前面就信谁”。
+    const candidates: string[] = [];
+    for (const attr of MEDIA_URL_ATTRS) {
+      const value = (node.attr(attr) ?? "").trim();
+      if (value.length > 0) candidates.push(value);
+    }
+    const srcset = (node.attr("srcset") ?? node.attr("data-srcset") ?? "").trim();
+    if (srcset.length > 0) {
+      // srcset 的每一项是“地址 1.5x”或“地址 640w”，取地址部分
+      for (const part of srcset.split(",")) {
+        const url = part.trim().split(/\s+/)[0] ?? "";
+        if (url.length > 0) candidates.push(url);
+      }
+    }
+    const src = pickMediaUrl(candidates, finalUrl);
+    if (src === null) return;
     const alt = node.attr("alt") ?? node.attr("title") ?? node.attr("aria-label") ?? "";
-    // 真图注：<figure><figcaption> 优先，其次同容器里 class 含 caption 的兄弟节点。
-    // 图注写的是“这张图画的什么”（准确率对比 / 训练损失 …），alt 常只是整篇文章标题。
+    // 真图注：<figure><figcaption> 优先，其次同容器里 class 含 caption 的兄弟节点，
+    // 都没有就看紧挨着的前一段短文字（合集页把“AI奶娃版本”写在小标题里）。
     const figCaption = node.closest("figure").find("figcaption").first().text();
     const caption = figCaption.trim().length > 0
       ? figCaption
-      : node.parent().find("[class*=caption], [class*=Caption], [class*=desc], [class*=Desc]").first().text();
+      : (node.parent().find("[class*=caption], [class*=Caption], [class*=desc], [class*=Desc]").first().text()
+        || nearbyLabel(node));
     const width = toPixels(node.attr("width"));
     const height = toPixels(node.attr("height"));
     // 正文配图判定：图够大，或者它落在正文化容器里。
@@ -1412,6 +1521,18 @@ export function collectImages($: cheerio.CheerioAPI, finalUrl: string): PageImag
     push(src, alt, width, height, inContent, caption);
   });
 
+  // 视频/音频：<video src>、<video><source src>、<audio src>，以及指向媒体文件的站内链接。
+  // 题面要“视频/动图”时，能直接打开的文件地址只能从这里拿到。
+  $("video, audio").each((_, element) => {
+    const node = $(element);
+    const direct = (node.attr("src") ?? "").trim();
+    if (direct.length > 0) push(direct, node.attr("title") ?? "", toPixels(node.attr("width")), toPixels(node.attr("height")), true, nearbyLabel(node));
+    node.find("source").each((__, source) => {
+      const src = ($(source).attr("src") ?? "").trim();
+      if (src.length > 0) push(src, node.attr("title") ?? "", null, null, true);
+    });
+  });
+
   // 背景图（部分站点的榜单截图用 background-image 挂出来）
   $("[style*=background-image]").each((_, element) => {
     if (result.length >= MAX_PAGE_IMAGES) return;
@@ -1421,11 +1542,11 @@ export function collectImages($: cheerio.CheerioAPI, finalUrl: string): PageImag
     push(match[1], "", null, null, true);
   });
 
-  // 有扩展名的图片链接（博客常把图表放在 <a href=".../fig1.png"> 里）
+  // 有媒体扩展名的链接（博客常把图表放在 <a href=".../fig1.png"> 里，视频站把成片放在 .mp4 上）
   $("a[href]").each((_, element) => {
     if (result.length >= MAX_PAGE_IMAGES) return;
     const href = ($(element).attr("href") ?? "").trim();
-    if (!IMAGE_EXT.test(href)) return;
+    if (!MEDIA_FILE_EXT.test(href)) return;
     push(href, $(element).text(), null, null, true);
   });
 
@@ -1685,7 +1806,7 @@ function imageLabel(image: PageImage, pageTitle: string): string {
 
 export const webFetchTool: ToolDefinition = {
   name: "web_fetch",
-  description: "抓取指定网页、PDF 或学术接口 JSON 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、发布时间、活动/报告时间、字段线索（日期/作者/来源/编号/播放量等精确值就近摘出）、正文片段；如果页面是栏目列表页，还会整理出「日期 | 标题 | 链接」列表、分页线索，以及页面自报的「共 N 条 / 共 M 页」；如果是论文/文献页，会额外给出题名与作者。统计条数、按时间段清点通知、查论文作者时都应打开列表页或论文页，不要只看检索摘要。查论文/作者/期刊/DOI 时可以直接传 Crossref（https://api.crossref.org/works?query.bibliographic=关键词&rows=5）或 OpenAlex（https://api.openalex.org/works?search=关键词）的接口地址，会整理成按署名顺序的作者列表。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。如果页面里有图表/截图，结果会单独列出“页面图片”及其地址（正文里嵌的标为“正文配图”）；题目问“图中哪几个点/曲线谁更高”“榜单/名单里第几名是谁”这类内容通常只存在于图片里，正文抽取不到，请用 read_chart 读取这些图片。页面里若链接了 .ipynb/.csv 等原始数据文件，也会列在“原始数据链接”里。正文里的侧栏、关注推荐、页脚导航会被自动剔除（剔除行数会说明），那些区块里的人名不是正文内容，不能当答案。",
+  description: "抓取指定网页、PDF 或学术接口 JSON 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、发布时间、活动/报告时间、字段线索（日期/作者/来源/编号/播放量等精确值就近摘出）、正文片段；如果页面是栏目列表页，还会整理出「日期 | 标题 | 链接」列表、分页线索，以及页面自报的「共 N 条 / 共 M 页」；如果是论文/文献页，会额外给出题名与作者。统计条数、按时间段清点通知、查论文作者时都应打开列表页或论文页，不要只看检索摘要。查论文/作者/期刊/DOI 时可以直接传 Crossref（https://api.crossref.org/works?query.bibliographic=关键词&rows=5）或 OpenAlex（https://api.openalex.org/works?search=关键词）的接口地址，会整理成按署名顺序的作者列表。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。如果页面里有图表/截图/动图/视频，结果会单独列出“页面图片/媒体直链”及其文件地址（正文里嵌的标为“正文配图”，文件型媒体标为“动图/视频”）；题目要的是图片、动图、gif 或视频本身（“图链接/直链/原图/mp4”）时，答案就写这些文件地址，不要用网页地址顶替。题目问“图中哪几个点/曲线谁更高”“榜单/名单里第几名是谁”这类内容通常只存在于图片里，正文抽取不到，请用 read_chart 读取这些图片。页面里若链接了 .ipynb/.csv 等原始数据文件，也会列在“原始数据链接”里。正文里的侧栏、关注推荐、页脚导航会被自动剔除（剔除行数会说明），那些区块里的人名不是正文内容，不能当答案。",
   parameters: {
     type: "object",
     properties: {
@@ -1773,12 +1894,21 @@ export const webFetchTool: ToolDefinition = {
         .filter((image): image is PageImage => image !== null)
       : images;
     const contentImages = images.filter((image) => image.inContent === true);
+    const kindTag = (image: PageImage): string => (image.kind === "video" ? "视频" : image.kind === "animated" ? "动图" : "");
+    /**
+     * 露几条。普通文章露 8 条省 token；页面里一旦有文件型媒体（动图/视频），
+     * 题面很可能就是冲它们来的，只露前 8 条会把第九张 gif 藏掉，所以放宽到 12 条。
+     */
+    const shown = images.some((image) => image.kind === "animated" || image.kind === "video") ? 12 : 8;
     const imagesText = images.length > 0
       ? [
-        `页面图片（共 ${images.length} 张候选，下面按“和题目相关”排序露前 ${Math.min(rankedImages.length, 8)} 张；标「正文配图」的是正文里嵌的图，榜单/名单/截图通常就在这类图里）:`,
-        ...rankedImages.slice(0, 8).map((image, index) =>
-          `· [${index + 1}] ${image.inContent === true ? "正文配图 | " : ""}${imageLabel(image, page.title).length > 0 ? `${imageLabel(image, page.title)} | ` : ""}${image.url}`),
-        "如果题目问的是“图中/曲线上的数值、哪几个点更高”或“榜单/名单里第几名是谁”，正文里通常没有这些内容：请用 read_chart 工具读取上面这些图片（排在前面的就是最像题目要的那张）。",
+        `页面图片/媒体直链（共 ${images.length} 个候选，下面按“和题目相关”排序露前 ${Math.min(rankedImages.length, shown)} 个；标「正文配图」的是正文里嵌的，标「动图」「视频」的是文件型媒体）:`,
+        ...rankedImages.slice(0, shown).map((image, index) => {
+          const tags = [image.inContent === true ? "正文配图" : "", kindTag(image)].filter((tag) => tag.length > 0).join(" ");
+          const label = imageLabel(image, page.title);
+          return `· [${index + 1}] ${tags.length > 0 ? `${tags} | ` : ""}${label.length > 0 ? `${label} | ` : ""}${image.url}`;
+        }),
+        "上面每一条都是文件直链（点开就是图片/动图/视频文件本身，不是介绍页）。题目要“图/动图/gif/视频/原图/图片链接/直链”时，答案就写这里对应的那条直链 URL，不要拿网页地址顶替；只有要读图里的数值或榜单名次时，才用 read_chart。",
       ].join("\n")
       : "";
     // 侧栏剔除提示：明确告诉模型“刚才那些推荐位的人名不是正文”，避免它再从记忆里捡回来
