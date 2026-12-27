@@ -1224,7 +1224,10 @@ export class MinimalAgent {
     // 再不行才退到材料里的字面值：判分只认具体值，白卷和答错同样是零分，
     // 但材料里往往已经有能站住的字面值（摘要里的身份标签、榜单行、公告里的数字）。
     // 这里只抄材料里真出现过的写法，找不到就保留“无法确认”，绝不替模型编一个。
-    if (isNonAnswer(answer) && this.evidenceRef.length > 0) {
+    // 但若本轮验收已经判过“答案无出处”，这一层也不许动：否则弃权会被换成从账本里
+    // 随手挑的词（实测“来自宇宙的锦鲤”“2、6”就是这么冒出来的），“宁可无法确认”
+    // 就成了空话，成绩单也分不清哪些是真答对、哪些是被硬塞的。
+    if (isNonAnswer(answer) && this.evidenceRef.length > 0 && !blockedByEvidence) {
       const literal = this.literalAnswer();
       if (literal.length > 0 && !isNonAnswer(literal)) {
         answer = literal;
