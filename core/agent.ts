@@ -1194,9 +1194,20 @@ export class MinimalAgent {
       notes,
       forcedFinal,
     });
+    /**
+     * 单一决策出口：答案只沿一条链往下走——模型/收口答复 → 验收 → 弃权。
+     * 判据只有一条：本轮验收是否判过“答案无出处”。判过就锁死，后面任何兜底层都不许回改。
+     * 以前这段有三处兜底各自判断，堵住一处又冒一处（实测弃权被换成了“来自宇宙的锦鲤”“2、6”），
+     * 所以收敛成一个开关：谁想动答案，先问 vetoed。
+     */
+    const evidenceVeto = (): boolean =>
+      accept(answer, this.contract, this.ledger).issues.some((issue) => issue.code === "unsupported-answer");
+    let vetoed = false;
+
     if (settled.length > 0) {
       if (settled !== answer) this.trace?.assistant(settled);
       answer = settled;
+      vetoed = evidenceVeto();
     } else if (answer.trim().length === 0) {
       // 收口那一轮也可能被网关掐成空消息：这时不能交空字符串——平台侧会记成
       // “本次模型调用未返回可记录的消息”，整题按空卷处理。先退到材料里的字面值兜底。
@@ -1208,15 +1219,14 @@ export class MinimalAgent {
         answer = "无法确认";
         notes.push("模型没有给出任何答案，已按“无法确认”落盘");
       }
+      vetoed = evidenceVeto();
     }
 
     // 模型自己交了“无法确认/未知”时，先把本轮前面已经给出过的具体答案捡回来：
     // “前面答了、最后反悔”是零分里最亏的一种——判分只看这一行字符串。
-    // 但这是“模型自己说不确定”时的挽救，不是给“验收判为无出处”开的后门：
-    // 硬校验说这条答案在材料里找不到依据时，兜底必须让路，否则拦截等于没有（实测被它整段还原）。
-    const blockedByEvidence = accept(answer, this.contract, this.ledger)
-      .issues.some((issue) => issue.code === "unsupported-answer");
-    if (isNonAnswer(answer) && this.bestDraft.length > 0 && !blockedByEvidence) {
+    // 但这是“模型自己说不确定”时的挽救，不是给“验收判为无出处”开的后门。
+    if (!vetoed) vetoed = evidenceVeto();
+    if (isNonAnswer(answer) && this.bestDraft.length > 0 && !vetoed) {
       answer = this.shapeAnswer(this.bestDraft, cleanQuery);
       notes.push("模型最后交的是“无法确认”，已用本轮前面给出的具体答案兜底");
     }
@@ -1224,10 +1234,8 @@ export class MinimalAgent {
     // 再不行才退到材料里的字面值：判分只认具体值，白卷和答错同样是零分，
     // 但材料里往往已经有能站住的字面值（摘要里的身份标签、榜单行、公告里的数字）。
     // 这里只抄材料里真出现过的写法，找不到就保留“无法确认”，绝不替模型编一个。
-    // 但若本轮验收已经判过“答案无出处”，这一层也不许动：否则弃权会被换成从账本里
-    // 随手挑的词（实测“来自宇宙的锦鲤”“2、6”就是这么冒出来的），“宁可无法确认”
-    // 就成了空话，成绩单也分不清哪些是真答对、哪些是被硬塞的。
-    if (isNonAnswer(answer) && this.evidenceRef.length > 0 && !blockedByEvidence) {
+    // 但验收已经判过“无出处”时这一层也不许动，否则弃权会被换成从账本里随手挑的词。
+    if (isNonAnswer(answer) && this.evidenceRef.length > 0 && !vetoed) {
       const literal = this.literalAnswer();
       if (literal.length > 0 && !isNonAnswer(literal)) {
         answer = literal;
