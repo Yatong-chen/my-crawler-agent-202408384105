@@ -21,6 +21,13 @@ const MAX_IMAGE_BYTES = 6_000_000;
 /** 单张图的读数超时：判题总预算只有 40~50s，读一张图不能吃掉一大半。 */
 const DEFAULT_TIMEOUT_MS = 18_000;
 /**
+ * 单张图读数的硬上限（“网关真延迟”的观测值）。
+ * 平台侧一张图要 7~19s（本地只要 1~2s），以前把复核/补读封在 9s，
+ * 到点必然是 "This operation was aborted"——图上明明白白有答案，却一张都没读回来。
+ * 调用方仍会用“剩余预算 - 落笔预留”再压一次，这里只负责别把上限设得比网关还短。
+ */
+export const VISION_CALL_CEILING_MS = 22_000;
+/**
  * 单次运行最多读几张图。
  * 4 张时出现过“想复核同一张图表却被上限挡住”（fast.ai 那题第一次读数只认出 1 个 epoch）；
  * 长文章（技术博客/图文教程）二三十张图，判错图只要一两百字就回来，所以抬到 8 张，
@@ -272,9 +279,11 @@ export async function readChartImage(
   const budgetFor = (): number => Math.min(cap, deadline - Date.now() - 1_500);
 
   const instruction = buildInstruction(question, mode);
+  // 下载图片只是“把图变成 data URL”这一步，不该独占读数的时间：图床慢的时候
+  // 8s 下载 + 20s 推理会把整题预算吃光。给 4s 上限，超时就退回“把 URL 交给模型”。
   const payload = await inlineImage(
     imageUrl,
-    Math.min(8_000, Math.max(2_000, budgetFor() / 3)),
+    Math.min(4_000, Math.max(2_000, budgetFor() / 3)),
     options.referer,
   );
 
@@ -322,7 +331,9 @@ export async function readChartImage(
   // 切块失败就退回整图那份读数，不要两手空空。
   const zoomed = zoomHalves(payload.bytes, payload.mime);
   if (zoomed === null) return whole;
-  const reading = await readZoomedChart(llm, zoomed, instruction, deadline, Math.min(cap, 9_000));
+  // 复核单块的上限跟整图同一口径：交叉点差几像素正是这里要读出来的，
+  // 封在 9s 等于把复核这一步直接作废（平台网关根本来不及返回）
+  const reading = await readZoomedChart(llm, zoomed, instruction, deadline, Math.min(cap, VISION_CALL_CEILING_MS));
   if (!reading.ok || looksIrrelevant(reading.text)) {
     log(dim(`  [vision] 放大复核没拿到更多信息，用整图读数 · ${reading.error ?? "判为不相关"}`));
     return whole;
@@ -621,6 +632,8 @@ function normalizeImageType(contentType: string): string | null {
 export function readChartTool(llm: LlmClient): ToolDefinition {
   return {
     name: "read_chart",
+    // 只有带图片的题才披露：纯文字题给了它只会多占篇幅
+    capabilities: ["vision"],
     description: "读取图片里的内容：折线图/柱状图逐点读数、表格截图的单元格，或榜单/名单/排名截图里的名次与名字。传图片地址（通常是 web_fetch 返回的“页面图片”里的 URL），mode=list 时按行抄名单，mode=chart（默认）时读图表数值。题目问“图中哪几个点/哪个更高”或“榜单上第几名是谁”这类需要看图的问题时使用；正文里通常没有这些内容。",
     parameters: {
       type: "object",
@@ -637,11 +650,12 @@ export function readChartTool(llm: LlmClient): ToolDefinition {
       if (!/^https?:/i.test(url) && !url.startsWith("data:")) throw new Error("url 必须是 http/https 图片地址");
       const question = String(args.question ?? "").trim();
       const mode: "chart" | "list" = String(args.mode ?? "").toLowerCase() === "list" ? "list" : "chart";
-      // 单张图不能吃掉整题：和自动读图一个口径（单次最多 9s），且只有预算充裕时才允许切块复核。
+      // 单张图不能吃掉整题：上限按网关真延迟给（22s），再按“剩余预算 - 1.5s”压一次。
+      // 以前这里封 9s，模型自己发起的复核几乎每次都 abort，一轮轮白等。
       const remaining = Math.max(1_500, ctx.deadline - Date.now() - 1_500);
       const reading = await readChartImage(llm, url, question, {
         deadline: ctx.deadline,
-        timeoutMs: Math.min(9_000, remaining),
+        timeoutMs: Math.max(6_000, Math.min(VISION_CALL_CEILING_MS, remaining)),
         mode,
         allowZoom: ctx.deadline - Date.now() > 30_000,
       });

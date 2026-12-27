@@ -16,6 +16,7 @@ import type { ToolDefinition } from "../core/types.ts";
 import { fieldFacts, focusExcerpt } from "../core/excerpt.ts";
 import {
   browserHeaders,
+  cookieHeaderFor,
   dateFrom,
   decodeBody,
   hostOf,
@@ -329,7 +330,14 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
     if (resolved !== null) url = resolved;
   }
 
-  if (isLoginWall(url)) {
+  /**
+   * 登录墙特判只在“没有登录态”时成立。
+   *
+   * 配了这个域名的 Cookie 之后，它就不再是墙：8 秒的试探性抓取会把渲染掐断在半路，
+   * 反而让“配了 cookie 也读不到”变成固定结论。带登录态就走正常抓取流程，给足时间。
+   */
+  const hasLoginCookie = cookieHeaderFor(url) !== null;
+  if (isLoginWall(url) && !hasLoginCookie) {
     // 登录墙站点也先让 Firecrawl 试一次（它带渲染与住宅出口，偶尔能拿到公开可见部分）；
     // 但只给 8 秒：这类站点大概率读不到，不能让它一次吃掉半题预算。
     const rescued = await rescue(url, maxChars, { ...options, timeoutMs: Math.min(timeoutMs, 8_000) });

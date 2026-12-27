@@ -336,6 +336,8 @@ export interface ScrapeResult {
 }
 
 /** 抓一个页面，返回清洗后的 Markdown。失败返回 ok=false，不抛异常。 */
+import { cookieHeaderFor } from "./http.ts";
+
 export async function firecrawlScrape(
   url: string,
   timeoutMs = 15_000,
@@ -397,6 +399,12 @@ export async function firecrawlScrape(
           url,
           formats: ["markdown"],
           onlyMainContent: true,
+          /**
+           * 渲染通道也要带登录态：登录墙挡的是“未登录的陌生访客”，
+           * 配了 FETCH_COOKIES 却只给直连通道用，等于把这个口子白留。
+           * 按域名后缀匹配，没有配置就不传——不改变匿名路径的行为。
+           */
+          ...(cookieHeaderFor(url) !== null ? { headers: { Cookie: cookieHeaderFor(url) as string } } : {}),
           // 让对端自己控制渲染等待，避免我们等太久。
           // minimalBody 时不传 timeout：列表页要和“普通抓取”共用同一份渲染缓存，
           // 参数一改缓存键就变，反而拿到更浅的半截结果。
@@ -417,11 +425,17 @@ export async function firecrawlScrape(
         }
         | null;
 
-      if (!response.ok || payload === null || payload.success === false) {
-        const reason = payload?.error ?? `HTTP ${response.status}`;
+      /**
+       * 判成功只看“有没有正文”。
+       * 实测 v2 会出现 `success:false` 却带着完整 markdown 的情况（长列表页尤其常见），
+       * 过去一律按失败处理，于是同一页在被判“HTTP 200”之后又被重抓一遍，白烧几十秒。
+       */
+      const hasBody = ((payload?.data?.markdown ?? "") as string).trim().length > 0;
+      if (!response.ok || payload === null || (payload.success === false && !hasBody)) {
+        const reason = payload?.error ?? (hasBody ? "" : `HTTP ${response.status}`);
         counters.failures += 1;
         if (isFatalStatus(response.status)) handleFatal(response.status, reason);
-        last = { ok: false, markdown: "", title: "", publishedAt: null, error: reason };
+        last = { ok: false, markdown: "", title: "", publishedAt: null, error: reason.length > 0 ? reason : "Firecrawl 返回空正文" };
         // 5xx/408 是对端临时不可用，重试一次常常就好；4xx 与熔断类状态重试也是白搭
         if (attempt + 1 < maxAttempts && retryableStatus(response.status)) continue;
         return last;

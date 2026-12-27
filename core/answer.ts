@@ -336,32 +336,74 @@ export function normalizeCountAnswer(answer: string, question: string): string {
  *
  * 这里只做“剥掉序号/量词外壳 + 换分隔符”，数值一个不动：
  *   第 2、6 个 epoch  →  2；6
+ *   epoch 2、6        →  2；6
  * 触发条件收得很紧——整条答案必须就是“若干数字用顿号/逗号/和连着”，
- * 前面最多一个“第”、每个数字后最多一个量词、末尾最多一个英文名词（题目问的那个词）。
+ * 前面最多一个“第”或一个英文量词（epoch/top 这类），每个数字后最多一个量词、
+ * 末尾最多一个英文名词（题目问的那个词）。
  * 只要答案里还有别的内容（单位、比较词、括号分组、多个小问的叙述），原样返回。
  */
 const ENUM_LIST_ANSWER = new RegExp(
-  "^第?\\s*([+-]?\\d[\\d,]*(?:\\.\\d+)?)\\s*(?:个|名|位|条|次|项|篇|所|台|种|部|款)?"
+  "^([A-Za-z][A-Za-z.\\-]{0,11}\\s*)?第?\\s*([+-]?\\d[\\d,]*(?:\\.\\d+)?)\\s*(?:个|名|位|条|次|项|篇|所|台|种|部|款)?"
   + "((?:\\s*[、,，和与]\\s*第?\\s*[+-]?\\d[\\d,]*(?:\\.\\d+)?\\s*(?:个|名|位|条|次|项|篇|所|台|种|部|款)?)+)"
   + "\\s*(?:[A-Za-z]{0,12})?$",
+);
+
+/**
+ * 只命中一个点时的写法（“第2个 epoch”“epoch 2”）。
+ * 判分要的是裸值，留着“第…个 epoch”这层外壳会被当成整段未命中。
+ * 只在答案里带英文单位词（epoch/step/iteration 这类）时才剥壳——
+ * “第3名”这种名次写法不动，那是名次题答案本身的一部分。
+ */
+const SINGLE_ENUM_ANSWER = new RegExp(
+  "^(?:[A-Za-z][A-Za-z.\\-]{0,11}\\s*)?第?\\s*([+-]?\\d[\\d,]*(?:\\.\\d+)?)"
+  + "\\s*(?:个|名|位|条|次|项|篇|所|台|种|部|款)?\\s*[A-Za-z]{0,12}$",
 );
 
 export function normalizeEnumerationAnswer(answer: string): string {
   const text = answer.trim().replace(/[。.]$/, "");
   const match = ENUM_LIST_ANSWER.exec(text);
-  if (match === null) return answer;
-  // 只有“带外壳”的写法才改写：答案本身就是“2、6”这类裸值列表时原样保留，
-  // 免得把顿号分隔改成「；」反而跟同样用顿号的答案对不上。
-  if (!/第|个|名|位|条|次|项|篇|所|台|种|部|款|[A-Za-z]/.test(text)) return answer;
-  const values = [match[1].replace(/,/g, "")];
-  for (const item of match[2].matchAll(/[+-]?\d[\d,]*(?:\.\d+)?/g)) values.push(item[0].replace(/,/g, ""));
+  if (match === null) {
+    const single = SINGLE_ENUM_ANSWER.exec(text);
+    if (single !== null && /[A-Za-z]/.test(text)) return single[1].replace(/,/g, "");
+    return answer;
+  }
+  // 参考答案里多段答案一律用「；」分开（`2；6`、`2017-05-24；2017-06-30`），
+  // 模型偶尔写成「2、6」，按「；」切段判分时会被当成一整段，所以裸值列表也只换分隔符。
+  const values = [match[2].replace(/,/g, "")];
+  for (const item of match[3].matchAll(/[+-]?\d[\d,]*(?:\.\d+)?/g)) values.push(item[0].replace(/,/g, ""));
   if (values.length < 2) return answer;
   return values.join("；");
 }
 
+/**
+ * 中文日期写法 → ISO：`2017年5月24日` → `2017-05-24`。
+ *
+ * 参考答案里的日期一律写成 `YYYY-MM-DD`（`2017-05-24；2017-06-30`），
+ * 模型却常按中文习惯写「2017年5月24日」——月份不补零、分隔符不同，逐字比就是错的。
+ * 只在「整条答案按「；」切段后每一段都是纯日期」时才改，带叙述或混合别的内容一律原样返回。
+ */
+const CN_DATE_SEGMENT = /^([12]\d{3})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]$/;
+
+function isoDateSegment(segment: string): string | null {
+  const match = CN_DATE_SEGMENT.exec(segment.trim());
+  if (match === null) return null;
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return `${match[1]}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+export function normalizeDateAnswer(answer: string): string {
+  const segments = answer.split(/[；;]/).map((segment) => segment.trim()).filter((segment) => segment.length > 0);
+  if (segments.length === 0) return answer;
+  const iso = segments.map(isoDateSegment);
+  if (iso.some((value) => value === null)) return answer;
+  return iso.join("；");
+}
+
 export function normalizeGroupedAnswer(answer: string, question: string): string {
   // 先剥“第…个/前…名”这类枚举外壳，再走后面的成组整理
-  const text = normalizeEnumerationAnswer(normalizeCountAnswer(answer.trim(), question));
+  const text = normalizeEnumerationAnswer(normalizeCountAnswer(normalizeDateAnswer(answer.trim()), question));
   if (text.length === 0) return answer;
   // 注意：这里的提前返回也要返回 text（已经是“中文数字→阿拉伯数字”之后的写法），
   // 返回原始 answer 会把归一化结果丢掉（“五个”又变回五个，判分照样不认）。

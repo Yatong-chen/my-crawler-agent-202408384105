@@ -180,6 +180,10 @@ export class LlmClient {
           }
           // 模型名不被网关接受时换成下一个候选，不要浪费时间重试
           if (isModelRejection(error)) break;
+          // 超时这一种不重试：网关卡住时，一次超时往往是“整段都不回”，
+          // 重试等于把同一份预算再烧一遍（实测 30s 超时 ×2 就把 180s 的题吃到了看门狗）。
+          // 让上层拿到这个失败、改走“用已有材料收口”，比再等一轮更有价值。
+          if (TIMEOUT_ERROR.test(messageOf(error))) break;
           // 只在还有余量时重试一次，避免把时间预算耗在重试上。
           if (attempt === 1 && timeoutMs > 6_000) {
             await sleep(500);
@@ -351,6 +355,13 @@ const VISION_SYSTEM_PROMPT = `你是图表读数助手。只读数，不推理�
 4. 不要给出任何图上读不出来的信息；图中没有坐标轴或数值时，直接说明这里是文字/照片还是示意图。`;
 
 /** 模型名不被网关接受（400/404/422 且提到 model）时，换下一个候选模型。 */
+/** 超时/被中断这一类失败：网关整体卡住，重试没有意义。 */
+const TIMEOUT_ERROR = /abort|timeout|超时|timed out|ETIMEDOUT/i;
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function isModelRejection(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
   if (!/HTTP (400|404|422|500)/.test(text)) return false;

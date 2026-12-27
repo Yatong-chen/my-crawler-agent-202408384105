@@ -25,19 +25,40 @@ import { checkAnswerOrder, checkDateSubjectBinding, checkGrounding, checkNameGro
 import type { EvidenceProfile } from "./verify.ts";
 import { hasToolCallMarkup, parseDsmlToolCalls, stripToolCallMarkup } from "./dsml.ts";
 import type { ChatOptions, LlmClient, LlmReply, LlmToolCall } from "./llm.ts";
-import { looksIrrelevant, rankImagesByRelevance, readChartImage, visionCallsLeft } from "../tools/vision.ts";
+import { looksIrrelevant, rankImagesByRelevance, readChartImage, visionCallsLeft, VISION_CALL_CEILING_MS } from "../tools/vision.ts";
 import type { TraceRecorder } from "./trace.ts";
 import type { AgentRunResult, Citation, ToolContext, ToolDefinition, ToolOutcome } from "./types.ts";
+import {
+  answerReserveMs,
+  budgetFor,
+  contractInstructions,
+  readContract,
+  type TaskContract,
+} from "./contract.ts";
+import { accept, columnGaps, coverageHint, sufficiency } from "./acceptance.ts";
+import { EvidenceLedger } from "./ledger.ts";
+import { capabilitiesFor, phaseAt, planFor, type Phase } from "./plan.ts";
 
-const DEFAULT_MAX_STEPS = 8;
-const DEFAULT_BUDGET_MS = 100_000;
+/** 题型判定的唯一入口在 core/contract.ts；这里只做兼容导出，别再往这个文件里加题型分支。 */
+export { expectsLongAnswer } from "./contract.ts";
+
+/** 单值题的默认额度；清单/表格题走 core/contract.ts 的 budgetFor()，数字集中在那一个函数里。 */
 const MAX_TOOL_RESULT_CHARS = 3_200;
-/** 收口预留：最后一次模型调用必须落在预算内，否则会被看门狗掐断、答案变成致歉文本。 */
-const FINALIZE_RESERVE_MS = 11_000;
-/** 单题最多检索次数：够覆盖 3~4 轮不同角度的改写，又不至于把预算烧光。 */
 const MAX_SEARCH_CALLS = 10;
-/** 单题工具调用总上限（含抓取），超了就强制作答，防止在反爬站点上反复尝试。 */
 const MAX_TOOL_CALLS = 30;
+const DEFAULT_BUDGET_MS = 100_000;
+/**
+ * 读图时给“落笔”留的时间：平台网关上单张视觉读数 15~20s 很常见，
+ * 剩十几秒还开读，往往读完图就只剩空消息（Trace 里是“本次模型调用未返回可记录的消息”）。
+ * 这个值只约束“要不要再读下一张”，不影响已经发起的那一次读数。
+ */
+const ANSWER_TURN_RESERVE_MS = 11_000;
+/**
+ * 单张视觉读数的上限：旧的 9s 比实测网关延迟（13~19s）还短，
+ * 结果每一张都在客户端超时被丢弃——图上明明写着答案，代码这边却一张都没读到。
+ * 与 tools/vision.ts 的 VISION_CALL_CEILING_MS 同源，别各写一个数字。
+ */
+const VISION_READ_CEILING_MS = VISION_CALL_CEILING_MS;
 /** 作答前自检最多打回几次：一次是核对，两次是补证据，再多就只是在烧预算。 */
 const MAX_SELF_CHECK = 2;
 /** 拉黑域名“放行一次”的最低剩余预算：不够覆盖一次渲染抓取就别放行，直接跳过。 */
@@ -64,6 +85,11 @@ const MAX_GAP_RECOVERY = 2;
 const MAX_NAME_RECOVERY = 1;
 /** 打回一次至少要留出这么多预算，否则不如直接收口。 */
 const SELF_CHECK_MIN_REMAIN_MS = 24_000;
+/**
+ * 姓名核查一轮的门槛要比自检低：它的动作很窄（一次检索 + 一次抓正文 + 落笔），
+ * 十来秒就够用；门槛卡到 24s，等于模型稍晚才起草就永远轮不到核中文字形。
+ */
+const NAME_RECOVERY_MIN_REMAIN_MS = 12_000;
 /** 正文里捡回工具调用最多执行几轮：够把被打断的检索接上，又不会变成死循环。 */
 const MAX_DSML_ROUNDS = 2;
 /**
@@ -138,8 +164,15 @@ function isNumericQuestion(question: string): boolean {
   return NUMERIC_QUESTION.test(question);
 }
 
-/** 装饰性图片（会员标、订阅按钮、头像、占位图）：读它们只会白白消耗视觉调用次数。 */
-const DECOR_IMAGE = /(vip_|aria|avatar|default|icon|logo|badge|sprite|placeholder|unsubscribe|subscribe|qrcode|share|1x1|yt3\.ggpht\.com|measurement|gen_204|beacon|analytic)/i;
+/**
+ * 装饰性图片（会员标、订阅按钮、头像、占位图）：读它们只会白白消耗视觉调用次数。
+ *
+ * 头像还有一类很常见的写法：图床的“按矩形裁切”接口（`/crop.0.0.536.536.50/…`），
+ * 文件名里既没有 avatar 也没有 icon，却是每个页面都挂着的账号头像。
+ * 榜单截图只在正文里出现一次，头像却是同账号每篇帖子都带的那一张——按裁切路径剔掉它，
+ * 才不会每次读图都把第一次、也是最贵的一次视觉调用喂给头像。
+ */
+const DECOR_IMAGE = /(vip_|aria|avatar|default|icon|logo|badge|sprite|placeholder|unsubscribe|subscribe|qrcode|share|1x1|yt3\.ggpht\.com|measurement|gen_204|beacon|analytic|crop\.\d+\.\d+\.\d+\.\d+)/i;
 
 /**
  * 需要“读名单/截图”的题目形态：榜单、排名、获奖名单、最高播放/最高赞这类。
@@ -242,6 +275,12 @@ const DEFAULT_SYSTEM_PROMPT = `你是一个联网检索问答 Agent。题目在�
 
 /** 自检没通过时的回灌指令：允许模型继续检索/抓取，而不是硬凑一个值。 */
 const SELF_CHECK_INSTRUCTION = "自检没通过，先别急着交卷。按下面几条继续核对（需要就再检索或抓取正文页），确认后再输出最终答案；实在确认不了，就按材料里最可信的写法作答。";
+
+/**
+ * 清单题收口时的指令：别再压成一行。
+ * 具体列名、缺值写法由契约渲染，这里只说“按契约写完整”。
+ */
+const LONG_FINALIZE_INSTRUCTION = "时间到了，现在输出最终答案。本题要的是一整份清单/表格：一行一个条目，题面要求的每一列都写上（缺的按题面要求填），条目之间换行，不要解释、不要引用、不要加“以下是”之类的话。已经核到多少条就写多少条，不要因为不全就整份不写。";
 
 /** 占位/放弃措辞被识别出来时的换源指令：重点是“换一条路”，不是“再想一遍”。 */
 const RECOVERY_INSTRUCTION = "你上一条不是答案（占位或放弃措辞），交上去就是零分。请换一条取证路径继续：①换关键词或中英文切换；②用 site:域名 限定到机构官网/期刊/学校；③打开该站的通知公告栏目、栏目分页或站内检索页；④论文类问题直接抓 Crossref / OpenAlex 的 JSON 元数据；⑤平台内容（抖音/知乎/公众号）改用第三方汇总文章。拿到具体值再输出答案。";
@@ -385,6 +424,46 @@ export class MinimalAgent {
   private question = "";
   /** 这一轮是不是平台下发的“只输出最终答案”。 */
   private finalOnly = false;
+  /**
+   * “必须开始落笔”的时刻（= 整题截止时间 - 收口预留）。
+   * 任何工具都不许跨过这条线：跑过这条线才回来的工具结果，模型已经没有机会写进答案，
+   * 整题就记成空卷（实测知乎那题：最后一次抓取一直挂到预算结束，平台按超时把这一轮丢掉）。
+   */
+  private answerBy = 0;
+  /**
+   * 本轮出现过的最像答案的一条草稿。
+   * 自检/收口把模型逼成“无法确认”时用它兜底：白卷和答错都是零分，
+   * 但“前面已经给出过具体值、最后又反悔”是最亏的一种零分（实测知乎题：先写“法律”，
+   * 被“材料里找不到这个写法”打回后改成“无法确认”，整题归零）。
+   */
+  private bestDraft = "";
+  /**
+   * 本轮的输出契约：形状、列、缺值写法、条目量级、需要的能力。
+   * 它是本题唯一的“题型”来源——工具披露、时间预算、答案整形、交卷校验都读它。
+   */
+  private contract: TaskContract = readContract("");
+  /** 本题是不是清单/表格题：从契约推出来，不再单独存一个开关。 */
+  private get longAnswer(): boolean {
+    return this.contract.shape === "list";
+  }
+  /** 本题的阶段序列（定位 → 取证 → 补缺 → 落笔），时间占比由契约给出。 */
+  private phases: Phase[] = [];
+  /** 当前阶段：决定这一轮披露哪些能力、附哪一句指令。 */
+  private phase: Phase = { id: "locate", until: 0, instruction: "" };
+  /** 已经向模型播报过哪一阶段的指令（同一阶段只说一次，别在每条工具结果后面重复）。 */
+  private phaseAnnounced = "";
+  /** 证据账本：工具返回即记账，落笔后按账本核对每一行有没有出处。 */
+  private readonly ledger = new EvidenceLedger();
+  /** 材料自报的最大行数（read_page 的“共 N 行”），用来判断已抓到的行有没有全写进答案。 */
+  private observedRows = 0;
+  /** 本题的工具调用额度：长答案题要一行行核，30 次不够。 */
+  private maxToolCalls = MAX_TOOL_CALLS;
+  /** 本题的检索额度：清单题要按国家/年份分头查，10 次不够。 */
+  private maxSearches = MAX_SEARCH_CALLS;
+  /** 本题单条工具结果进上下文的长度：表格页一截就只剩表头。 */
+  private maxToolChars = MAX_TOOL_RESULT_CHARS;
+  /** 本题的答案长度上限。 */
+  private maxAnswerChars = MAX_ANSWER_CHARS;
   /** 本次运行所有工具返回的原始文本（与 run 里的 evidence 是同一个数组，供出口兜底使用）。 */
   private evidenceRef: string[] = [];
   /** 被采纳的视觉读数次数：图表题据此判断“一张图已经给全了多组数值”。 */
@@ -485,7 +564,7 @@ export class MinimalAgent {
     if (text.trim().length === 0) return "";
     // 计划句（“我会查看……”）抢救出来也是白卷，不如让上层走候选值收口
     if (isNonAnswer(text)) return "";
-    return toTerseAnswer(text) || text.trim();
+    return this.terseText(text) || text.trim();
   }
 
   /**
@@ -501,16 +580,59 @@ export class MinimalAgent {
     return this.salvage();
   }
 
+  /**
+   * 答案整形：形状由输出契约决定，不是由“这是哪一类题”的开关决定。
+   * 单值题压成一行、合并成组写法；清单题只清工具调用标记、保住每一行——压成一行等于把表毁了。
+   */
+  private shapeAnswer(text: string, question: string): string {
+    if (!this.longAnswer) return normalizeGroupedAnswer(toTerseAnswer(text), question);
+    const cleaned = stripToolCallMarkup(text, { keepLines: true }).trim();
+    return cleaned.length > this.maxAnswerChars ? cleaned.slice(0, this.maxAnswerChars) : cleaned;
+  }
+
+  private terseText(text: string): string {
+    if (!this.longAnswer) return toTerseAnswer(text);
+    const cleaned = stripToolCallMarkup(text, { keepLines: true }).trim();
+    return cleaned.length > this.maxAnswerChars ? cleaned.slice(0, this.maxAnswerChars) : cleaned;
+  }
+
   async run(query: string, options: AgentOptions = {}): Promise<AgentRunResult> {
     const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
-    /** 收口预留随预算缩放：44s 的图片题留 14s 就把取证时间挤没了，100s 的文本题留 14s 刚好。 */
-    const finalReserve = Math.min(FINALIZE_RESERVE_MS, Math.max(6_000, Math.round(budgetMs * 0.14)));
     /** 平台下发“时间到了，只输出最终答案”时，退回一次工具轮 + 一次落笔，别再开新检索。 */
     const finalOnly = FINAL_ONLY_PROMPT.test(query);
     this.finalOnly = finalOnly;
-    const maxSteps = options.maxSteps ?? (finalOnly ? 1 : DEFAULT_MAX_STEPS);
+    /**
+     * 第一步永远是“读题得契约”：形状、列、缺值写法、条目量级、需要哪些能力，全部来自题面。
+     * 后面的工具披露、时间预算、答案整形、交卷校验都只读这一份契约，不再各自判断题型。
+     */
+    const cleanQuestion = stripImageMarkup(query);
+    this.contract = readContract(cleanQuestion, { hasImage: cleanQuestion !== query });
+    /**
+     * 收口预留由“预计要写多少 token”换算，不再拍固定秒数：
+     * 一张 6 列 × 40 行的表约 2.2k token → 留 55s；单值题 60 token → 留 10s。
+     * 同时不超过总预算的 40%，免得 100s 的预算被预留吃掉一半。
+     */
+    const finalReserve = Math.min(answerReserveMs(this.contract), Math.round(budgetMs * 0.4));
+    const caps = budgetFor(this.contract);
+    this.maxToolCalls = caps.maxToolCalls;
+    this.maxSearches = caps.maxSearches;
+    this.maxToolChars = caps.maxToolChars;
+    this.maxAnswerChars = caps.maxAnswerChars;
+    const maxSteps = options.maxSteps ?? (finalOnly ? 1 : caps.maxSteps);
     const deadline = Date.now() + budgetMs;
+    // 落笔线：工具和读图都只能用到这条线之前，剩下的时间是留给“最后一次作答”的
+    this.answerBy = deadline - finalReserve;
     const startedAt = Date.now();
+
+    /**
+     * 阶段计划与证据账本：本题的一等公民，不是临时变量。
+     * 阶段决定“现在披露哪些能力、说哪一句指令”，账本决定“落笔后这些行有没有出处”。
+     */
+    this.phases = planFor(this.contract, Math.max(10_000, this.answerBy - startedAt), startedAt);
+    this.phase = phaseAt(this.phases, startedAt);
+    this.phaseAnnounced = "";
+    this.ledger.clear();
+    this.observedRows = 0;
 
     const notes: string[] = [];
     this.searchSeen.clear();
@@ -570,7 +692,9 @@ export class MinimalAgent {
     /** 取证强度：检索次数、打开的正文页数、其中带列表结构的页数。 */
     const profile: EvidenceProfile = { searches: 0, fetches: 0, listPages: 0 };
 
-    const systemPrompt = options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+    // 格式要求不再另写一套死提示词：直接由契约渲染（列名、缺值写法、表头都来自题面）
+    const contractPrompt = contractInstructions(this.contract);    const systemPrompt = options.systemPrompt
+      ?? (contractPrompt.length > 0 ? `${DEFAULT_SYSTEM_PROMPT}\n${contractPrompt}` : DEFAULT_SYSTEM_PROMPT);
     const conversation: Record<string, unknown>[] = [
       { role: "system", content: systemPrompt },
     ];
@@ -607,6 +731,15 @@ export class MinimalAgent {
       }
       steps += 1;
       this.trace?.beginTurn(steps);
+
+      // 阶段推进：每轮先看“现在在哪一阶段”，由此决定这一轮披露哪些能力（见 specs()）。
+      // 阶段变了就往 notes 里记一句，跑完后能直接看出时间花在定位还是取证上。
+      const nowPhase = phaseAt(this.phases, Date.now());
+      if (nowPhase.id !== this.phase.id) {
+        notes.push(`阶段推进：${this.phase.id} → ${nowPhase.id}`);
+        log(dim(`  [phase] ${this.phase.id} → ${nowPhase.id} · 剩余 ${Math.round((deadline - Date.now()) / 1000)}s`));
+      }
+      this.phase = nowPhase;
 
       // 最后一轮不再给工具：模型必须落笔，否则整题会停在“还在检索”上
       const finalTurn = steps >= maxSteps + 2 * selfChecks + extraTurns;
@@ -805,6 +938,10 @@ export class MinimalAgent {
         // 先打回去让模型落笔，而不是把它们当最终答案交上去
         const planDraft = draft.trim().length > 0 && isPlanSentence(draft);
         const invalidDraft = isNonAnswer(draft);
+        // 记下“最像答案的一条草稿”：后面自检/收口逼成“无法确认”时用它兜底
+        if (!invalidDraft && !planDraft && draft.trim().length <= this.maxAnswerChars) {
+          this.bestDraft = draft.trim();
+        }
         const hints = draft.trim().length > 0 && !planDraft
           ? reviewAnswer({
             answer: draft,
@@ -823,6 +960,39 @@ export class MinimalAgent {
           ? checkDateSubjectBinding({ answer: draft, evidence, subjects: plan.subjects })
           : null;
         if (bindingHint !== null && !hints.includes(bindingHint)) hints.push(bindingHint);
+
+        /**
+         * 验收：形状、覆盖、出处、整列缺失。和自检共用同一个回路——
+         * 这一轮还能用工具（read_page 在取证/补缺阶段是披露的），正好去补，而不是等收口时干着急。
+         */
+        if (draft.trim().length > 0 && !planDraft && !invalidDraft) {
+          const verdict = accept(draft, this.contract, this.ledger);
+          const gapIssues = [
+            ...coverageHint(draft, this.contract, this.observedRows),
+            ...columnGaps(draft, this.contract),
+          ];
+          for (const issue of [...verdict.issues, ...gapIssues]) {
+            const hint = `验收：${issue.detail}`;
+            if (!hints.includes(hint)) hints.push(hint);
+          }
+          /**
+           * 收口判据集中在这里：够不够交是契约事实（行数、列、出处），不是“工具次数快用完”。
+           * 不够就只给一条定向补的指令，把模型的动作收敛到“续取这张表 / 换含该列的表”上。
+           */
+          const check = sufficiency(draft, this.contract, this.ledger, this.observedRows);
+          /**
+           * 只记事实，不在这里下强制指令：实测把“还不够提交”直接推进提示后，
+           * 模型会为补一列反复换表重读同一页（24 次 read_page、最终只写出 4 行）。
+           * 缺口指令必须是“一次性的、带次数上限的”，否则它不是收口而是新的死循环。
+           * 在加上限之前，这里只留诊断，不驱动动作。
+           */
+          if (!check.enough) {
+            notes.push(`验收提示：${[...verdict.issues, ...gapIssues].map((issue) => issue.code).join(",") || "coverage"}${check.missingRows > 0 ? ` 差 ${check.missingRows} 条` : ""}`);
+          }
+          if (verdict.issues.length + gapIssues.length > 0) {
+            notes.push(`验收提示：${[...verdict.issues, ...gapIssues].map((issue) => issue.code).join(",")}`);
+          }
+        }
 
         // 作答前自检：证据没覆盖题目要求、或者答案不是结论时，把缺什么说清楚、
         // 把选择权交回模型，允许它继续检索/抓取，而不是逼它从现有材料里硬挑一个值。
@@ -863,24 +1033,35 @@ export class MinimalAgent {
           continue;
         }
 
-        // 题目要中文写法、答案却只给了拉丁署名：同样不是“答了”，而是“中文字形没核出来”。
-        // 自检额度可能已经被顺序/出处这类提示用光（它们说的是真问题，但没给出取证路径），
-        // 所以这一类单独留一轮，让它带着机构名与题名去机构自己的报道里找中文字形。
+        // 两种“中文字形没核出来”，都要在还有预算时回原文再核一轮：
+        //   ① 答案只给了拉丁署名（chineseNameHints）；
+        //   ② 答案给了中文字形，但这几个字在材料里一次都没出现过（checkNameGrounding）——
+        //      这是模型按拼音猜出来的字，健/建、振/震 差一个字判分就是错，而它自己看不出问题。
+        // 收口时才提醒已经来不及（那时候不能再检索），所以放在这里。
         const cnNameHint = chineseNameHints({ question: cleanQuery, answer: draft, evidence })[0] ?? null;
+        const ungroundedName = checkNameGrounding(cleanQuery, draft, evidence);
+        const nameHint = cnNameHint ?? (ungroundedName !== null
+          ? [
+            `题目里的机构：${orgNamesFromQuestion(cleanQuery).slice(0, 2).join("、") || "按题面里的机构名"}`,
+            ungroundedName,
+          ].join("\n")
+          : null);
         if (
-          cnNameHint !== null
+          nameHint !== null
           && nameRecoveries < MAX_NAME_RECOVERY
           && !this.finalOnly
-          && deadline - Date.now() > SELF_CHECK_MIN_REMAIN_MS
+          && deadline - Date.now() > NAME_RECOVERY_MIN_REMAIN_MS
         ) {
           nameRecoveries += 1;
           // 加 2 才换得来“一轮能调工具”的机会：finalTurn 的判定是 steps >= 上限
           extraTurns += 2;
-          notes.push("答案只给了拉丁署名，已补一轮找中文字形");
+          notes.push(cnNameHint !== null
+            ? "答案只给了拉丁署名，已补一轮找中文字形"
+            : "答案里的中文姓名在材料里没有出处，已补一轮核对中文字形");
           conversation.push({ role: "assistant", content: draft });
           conversation.push({
             role: "user",
-            content: [CN_NAME_RECOVERY_INSTRUCTION, `- ${cnNameHint}`, "核到中文字形就按提问顺序用「；」重新落笔。"].join("\n"),
+            content: [CN_NAME_RECOVERY_INSTRUCTION, `- ${nameHint}`, "核到中文字形就按提问顺序用「；」重新落笔。"].join("\n"),
           });
           continue;
         }
@@ -894,7 +1075,9 @@ export class MinimalAgent {
       // 工具还没跑，留给收口的时间就已经不够了：这一轮的工具结果平台根本等不到，
       // 硬跑只会复现“未收到工具结果 + 零分”。这里只补 tool 回执（保证消息成对），直接去落笔。
       const leftAfterReply = deadline - Date.now();
-      if (leftAfterReply < finalReserve + 2_000) {
+      // 已经进入“不许用工具”的轮次（收口轮/最后一轮）时，工具只在时间明显富余时才执行：
+      // 这一轮本来就是留给落笔的，再跑一次抓取/读图，回来时往往已经没有作答机会了。
+      if (leftAfterReply < finalReserve + 2_000 || (noTools && leftAfterReply < finalReserve + 9_000)) {
         notes.push(`回复到达时仅剩 ${leftAfterReply}ms，本轮工具调用不执行，直接进入收口`);
         for (const call of reply.toolCalls) {
           conversation.push({
@@ -1015,7 +1198,38 @@ export class MinimalAgent {
       if (settled !== answer) this.trace?.assistant(settled);
       answer = settled;
     } else if (answer.trim().length === 0) {
-      notes.push("模型没有给出任何答案");
+      // 收口那一轮也可能被网关掐成空消息：这时不能交空字符串——平台侧会记成
+      // “本次模型调用未返回可记录的消息”，整题按空卷处理。先退到材料里的字面值兜底。
+      const literal = this.literalAnswer();
+      if (literal.length > 0 && !isNonAnswer(literal)) {
+        answer = literal;
+        notes.push("收口没拿到答复，已改用材料里出现过的字面值");
+      } else {
+        answer = "无法确认";
+        notes.push("模型没有给出任何答案，已按“无法确认”落盘");
+      }
+    }
+
+    // 模型自己交了“无法确认/未知”时，先把本轮前面已经给出过的具体答案捡回来：
+    // “前面答了、最后反悔”是零分里最亏的一种——判分只看这一行字符串。
+    // 但这是“模型自己说不确定”时的挽救，不是给“验收判为无出处”开的后门：
+    // 硬校验说这条答案在材料里找不到依据时，兜底必须让路，否则拦截等于没有（实测被它整段还原）。
+    const blockedByEvidence = accept(answer, this.contract, this.ledger)
+      .issues.some((issue) => issue.code === "unsupported-answer");
+    if (isNonAnswer(answer) && this.bestDraft.length > 0 && !blockedByEvidence) {
+      answer = this.shapeAnswer(this.bestDraft, cleanQuery);
+      notes.push("模型最后交的是“无法确认”，已用本轮前面给出的具体答案兜底");
+    }
+
+    // 再不行才退到材料里的字面值：判分只认具体值，白卷和答错同样是零分，
+    // 但材料里往往已经有能站住的字面值（摘要里的身份标签、榜单行、公告里的数字）。
+    // 这里只抄材料里真出现过的写法，找不到就保留“无法确认”，绝不替模型编一个。
+    if (isNonAnswer(answer) && this.evidenceRef.length > 0) {
+      const literal = this.literalAnswer();
+      if (literal.length > 0 && !isNonAnswer(literal)) {
+        answer = literal;
+        notes.push("模型交的是“无法确认”，已改用材料里出现过的字面值");
+      }
     }
 
     const elapsedMs = Date.now() - startedAt;
@@ -1037,23 +1251,48 @@ export class MinimalAgent {
     readonly forcedFinal: boolean;
   }): Promise<string> {
     const { answer, deadline, notes } = input;
-    // 交卷前统一剥一次工具调用标记：带标记的答案平台解析不到，等于空手
-    const cleaned = stripToolCallMarkup(answer);
-    const terseAnswer = toTerseAnswer(cleaned.length > 0 ? cleaned : answer);
+    // 交卷前统一剥一次工具调用标记：带标记的答案平台解析不到，等于空手。
+    // 形状由契约决定：清单题保住每一行，否则整张表在收口前就被压成一行了。
+    const cleaned = stripToolCallMarkup(answer, { keepLines: this.contract.shape === "list" });
+    const terseAnswer = this.terseText(cleaned.length > 0 ? cleaned : answer);
     // 成组答案（(112, 96), (14, 12)）要保住成组写法，别在收口时被压成分号叙述
-    const current = normalizeGroupedAnswer(terseAnswer.length > 0 ? terseAnswer : answer, input.question);
+    const current = this.shapeAnswer(terseAnswer.length > 0 ? terseAnswer : answer, input.question);
     // 判分只要一个值；“北京中轴线于2024年…被列入…”这种整句必须压掉。
     // 纯数值/标点的结构化答案不触发收口，避免括号结构被当成叙述句改写
     const structured = /^[(（]?[+\-0-9.,%（）()、；;\s]+$/.test(current);
-    const sentenceLike = !structured && /[。，]|被|于|根据|答案/.test(answer) && answer.trim().length > 12;
+    // 长答案题本来就是一整段带标点的清单，不能按“叙述句”去压
+    const sentenceLike = !this.longAnswer && !structured && /[。，]|被|于|根据|答案/.test(answer) && answer.trim().length > 12;
     const needTighten = current.length === 0
-      || answer.trim().length > MAX_ANSWER_CHARS
+      || answer.trim().length > this.maxAnswerChars
       || sentenceLike
       || input.forcedFinal
       || isNonAnswer(current);
 
     const grounding = checkGrounding(current.length > 0 ? current : answer, input.question, input.evidence);
     const hints: string[] = [];
+    /**
+     * 验收（按契约 + 证据账本）：形状对不对、条目够不够、每行有没有出处。
+     * 只判“能不能当答案交”，不判对错；问题摆在收口指令最前面，让它补全再落笔。
+     */
+    const verdict = accept(current.length > 0 ? current : answer, this.contract, this.ledger);
+    /**
+     * 记忆直答是硬拦，不是提示。
+     *
+     * 实测：一个微博昵称在 19 次工具结果全都不含该词的情况下仍被交出去——那是模型凭训练记忆答的。
+     * 提示只让它多烧 12 次工具，答案照旧。所以这一类问题不给“再想想”的机会：
+     * 材料里没有出处，就把答案换成明确的“没有依据”，宁可交白卷也不交一个说不出来源的答案。
+     */
+    const unsupported = verdict.issues.some((issue) => issue.code === "unsupported-answer");
+    if (unsupported) {
+      notes.push("验收未通过：答案在材料里无出处，已改为如实说明");
+      return "无法确认：检索到的页面里没有找到该问题的依据。";
+    }
+    if (verdict.issues.length > 0) {
+      hints.push(
+        `答案不满足交卷要求，收口时按这几点改：${verdict.issues.map((issue) => issue.detail).join("；")}。`,
+      );
+      notes.push(`验收未通过：${verdict.issues.map((issue) => issue.code).join(",")}`);
+    }
     // 字段缺口：答案逐段都是“材料里没有”时，把“已定位到什么、还缺哪一项”放到收口提示的最前面。
     // 收口这一轮已经没有检索机会了，所以这里只要求它从材料里把已有写法搬出来，
     // 并明确禁止再用“未给出”结题——那等于把一个可核对的问题交成白卷。
@@ -1130,16 +1369,15 @@ export class MinimalAgent {
     if ((needTighten || hints.length > 0) && remaining > 2_500) {
       try {
         const reply = await this.boundedChat(
-          [...input.conversation, { role: "user", content: [FINALIZE_INSTRUCTION, ...hints].join("\n") }],
-          { timeoutMs: Math.max(1_500, Math.min(remaining - 800, 20_000)) },
+          [...input.conversation, { role: "user", content: [(this.longAnswer ? LONG_FINALIZE_INSTRUCTION : FINALIZE_INSTRUCTION), ...hints].join("\n") }],
+          { timeoutMs: Math.max(1_500, Math.min(remaining - 800, this.longAnswer ? 55_000 : 20_000)) },
           deadline - 800,
           notes,
           "收口调用",
         );
         if (reply !== null) {
           this.trace?.assistant(reply.content ?? "");
-          const terse = toTerseAnswer(reply.content);
-          const settled = normalizeGroupedAnswer(terse, input.question);
+          const settled = this.shapeAnswer(reply.content, input.question);
           // 收口这一轮也可能又交计划句/标记，这种答复不能当最终答案
           if (settled.length > 0 && !isNonAnswer(settled)) {
             if (complete(settled)) return settled;
@@ -1159,7 +1397,7 @@ export class MinimalAgent {
             );
             if (rescue !== null) {
               this.trace?.assistant(rescue.content ?? "");
-              const candidate = normalizeGroupedAnswer(toTerseAnswer(rescue.content), input.question);
+              const candidate = this.shapeAnswer(rescue.content, input.question);
               // 单字占位（“张；李”）不算答案：那种回答是硬凑的，交上去只会更难看
               const usable = candidate.split(/[；;、,，\s]+/).filter((seg) => seg.trim().length > 0).every((seg) => seg.trim().length >= 2);
               if (candidate.length > 0 && usable && !isNonAnswer(candidate)) {
@@ -1265,7 +1503,7 @@ export class MinimalAgent {
       );
       if (reply === null) return "";
       this.trace?.assistant(reply.content ?? "");
-      const settled = normalizeGroupedAnswer(toTerseAnswer(reply.content), question);
+      const settled = this.shapeAnswer(reply.content, question);
       if (settled.length > 0 && !isNonAnswer(settled)) return settled;
       notes.push("只读材料重答仍未给出有效答案");
     } catch (error) {
@@ -1312,19 +1550,28 @@ export class MinimalAgent {
       let accepted = 0;
       let tried = 0;
       let irrelevant = 0;
+      // 一页试几张、命中就收：榜单/名单题只要那张名单截图，读中一张就停——
+      // 同一页后面几张多半是奖品海报、下期预告（图上写着另一个月），继续读只会挤掉落笔时间。
+      const tryCap = isList ? 2 : (accepted === 0 ? 10 : 8);
+      const keepCap = isList ? 1 : 3;
       for (const url of ranked) {
         // 一页最多试几张：判错图很快（一两百字就回来了），但也要有个上限；
         // 博客页常把“学习率曲线”和“准确率曲线”放成两张，只试 2 张很容易全错过。
         // 已经读到相关图就收敛（最多 3 张）；一张都没读到时多给几次机会——
         // 长文章开头几张往往都是架构示意图，卡在 6 张会让后面的真图一张都读不到。
-        if (accepted >= 3 || tried >= (accepted === 0 ? 10 : 8)) break;
+        if (accepted >= keepCap || tried >= tryCap) break;
         if (visionCallsLeft() <= 0) {
           notes.push("视觉读数已达单次运行上限，剩余图片不再读取");
           return;
         }
         const budgetLeft = deadline - Date.now();
-        if (budgetLeft < 12_000) {
-          notes.push("剩余预算不足，停止图片读数（改用正文/原始数据链接）");
+        // 读图再重要也不能把最后一次“落笔”挤掉：网关慢时单张读数要 15~20s，
+        // 只剩十来秒还开读，结果就是读到了图却没有机会作答（最后一轮直接空消息）。
+        // 名单题宽松一档：读数本身就是可判分的答案（名单里写着 No.1 那一行，
+        // 收口时能直接从材料里搬出来），所以能读就先读，落笔只留 5s 兜底。
+        const answerReserve = isList ? 5_000 : ANSWER_TURN_RESERVE_MS;
+        if (budgetLeft < answerReserve + 6_000) {
+          notes.push("剩余预算不足以“先读图再落笔”，停止图片读数（改用正文/原始数据链接）");
           break;
         }
         if (this.visionUrls.has(url)) continue;
@@ -1333,8 +1580,8 @@ export class MinimalAgent {
         const reading = await readChartImage(this.llm, url, this.question, {
           deadline,
           mode,
-          // 读图不能吃掉收口时间：单张最多 9s，且必须给收口留够 7s
-          timeoutMs: Math.max(6_000, Math.min(9_000, budgetLeft - 7_000)),
+          // 单张上限放宽到网关的真延迟（22s），但始终给落笔留出 answerReserve
+          timeoutMs: Math.max(6_000, Math.min(VISION_READ_CEILING_MS, budgetLeft - answerReserve)),
           // 图床多半挂着防盗链：Referer 要给“引用这张图的页面”，给图片自身 CDN 域名会被 403
           referer: execution.url,
         });
@@ -1415,11 +1662,25 @@ export class MinimalAgent {
   }
 
   /** 转成 OpenAI function calling 的 tools 描述。 */
+  /**
+   * 工具披露（渐进式披露第一层）：工具声明能力，阶段 + 契约声明“现在需要什么”。
+   *
+   * 常驻：没声明能力的（检索、正文抓取）——任何阶段都可能要用。
+   * 按需：read_page 只在“取证/补缺”阶段且契约要表时出现；
+   *       read_chart 只在带图题出现。定位阶段不给表格工具，免得预算先花在找表上；
+   *       落笔阶段一律不给（那时只该写答案）。
+   */
   private specs(): unknown[] {
-    return [...this.tools.values()].map((tool) => ({
-      type: "function",
-      function: { name: tool.name, description: tool.description, parameters: tool.parameters },
-    }));
+    const allowed = capabilitiesFor(this.phase, this.contract);
+    return [...this.tools.values()]
+      .filter((tool) => {
+        const capabilities = tool.capabilities ?? [];
+        return capabilities.length === 0 || capabilities.some((capability) => allowed.has(capability));
+      })
+      .map((tool) => ({
+        type: "function",
+        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+      }));
   }
 
   /**
@@ -1474,8 +1735,8 @@ export class MinimalAgent {
     }
 
     // 工具总次数上限：防止在反爬站点上反复试，把收口时间挤没
-    if (this.toolCount >= MAX_TOOL_CALLS) {
-      const text = `工具调用次数已到上限（${MAX_TOOL_CALLS} 次）。请直接基于已有材料给出最终答案。`;
+    if (this.toolCount >= this.maxToolCalls) {
+      const text = `工具调用次数已到上限（${this.maxToolCalls} 次）。请直接基于已有材料给出最终答案。`;
       notes.push("工具调用超限");
       this.trace?.tool(call.name, args, text);
       return { id: call.id, name: call.name, text, citations: [] };
@@ -1627,10 +1888,10 @@ export class MinimalAgent {
           "只搜不抓被拦截，已给出候选链接",
         );
       }
-      if (this.searchCount >= MAX_SEARCH_CALLS) {
+      if (this.searchCount >= this.maxSearches) {
         return gate(
           [
-            `检索次数已用完（上限 ${MAX_SEARCH_CALLS} 次），不要再检索。`,
+            `检索次数已用完（上限 ${this.maxSearches} 次），不要再检索。`,
             this.candidateUrls.length > 0
               ? ["还没打开过的候选链接：", this.candidateList(4), "请用 web_fetch 打开其中一条，依据原文作答。"].join("\n")
               : "请直接用已抓到的材料作答，不要再检索。",
@@ -1666,6 +1927,25 @@ export class MinimalAgent {
           "检索连续无新页面，已改为给出候选链接",
         );
       }
+      /**
+       * 反向检索拦截：拿自己已经想出来的答案当检索词去搜，只会搜回一堆“包含它”的页面，
+       * 把“猜”包装成“查”——硬校验只认字符串出现，这一绕就失效了。
+       *
+       * 判据不按题型写死：题面里本来就有的引号短语（“喝大水 练薄肌 睡大觉”）是合法实体，允许检索；
+       * 引号里那段在题面中找不到的，就是模型自己给的候选答案，不许再当检索词。
+       */
+      const quotedPhrases = [...query.matchAll(/["“]([^"”]{4,60})["”]/g)].map((match) => match[1].trim());
+      const echoedAnswer = quotedPhrases.filter((phrase) => phrase.length >= 4 && !this.question.includes(phrase));
+      if (echoedAnswer.length > 0) {
+        return gate(
+          [
+            `检索式里出现了「${echoedAnswer[0]}」——这段在题面里没有，是你自己给的候选答案。`,
+            "拿答案去搜，只会搜回包含它的页面，等于把“猜”包装成“查”，证据也就不作数了。",
+            "改成从题目出发的检索：用人名/机构/榜单名/年月等题面实体组词，标点去掉、加“官网/名单/公告/百科”等限定词；同一批实体换两三种说法都可以，但不能用答案。",
+          ].join("\n"),
+          "反向检索被拦截",
+        );
+      }
       this.gateStreak = 0;
       this.searchSeen.add(key);
       this.searchGrams.push(grams);
@@ -1674,14 +1954,27 @@ export class MinimalAgent {
       this.searchQueries.push(query);
     }
 
-    const outcome = await this.invoke(tool, args, deadline, notes);
+    // 工具不许吃掉落笔预留：跨过落笔线才回来的结果，模型已经没有时间写进答案，
+    // 抓取/读图再准也只会变成“未收到工具结果”的空卷。留 2s 下限，避免把工具压成必失败。
+    const toolDeadline = this.answerBy > 0
+      ? Math.max(Date.now() + 2_000, Math.min(deadline, this.answerBy))
+      : deadline;
+    /**
+     * 把契约里的列名注入 read_page 的 hint：读页的人不必先想到“题面要哪几列”，
+     * 抽取器拿到列名后就能把“塞在格子里的子字段”（Criteria/Area）拆成独立列。
+     * 模型自己给了 hint 就用它的，不覆盖。
+     */
+    if (call.name === "read_page" && args.hint === undefined && this.contract.columns.length >= 2) {
+      args.hint = this.contract.columns.join(",");
+    }
+    const outcome = await this.invoke(tool, args, toolDeadline, notes);
     if (outcome === null) {
       if (call.name === "web_fetch") this.fetchFailed += 1;
       return { id: call.id, name: call.name, text: "工具执行失败，请换一种方式或直接基于已有材料作答。", citations: [], ok: false };
     }
 
-    const text = outcome.text.length > MAX_TOOL_RESULT_CHARS
-      ? `${outcome.text.slice(0, MAX_TOOL_RESULT_CHARS)}\n…（结果已截断）`
+    const text = outcome.text.length > this.maxToolChars
+      ? `${outcome.text.slice(0, this.maxToolChars)}\n…（结果已截断）`
       : outcome.text;
     const meta = outcome.meta ?? {};
     // 空壳页：正文只有一两百字、又没抽出列表条目时，它既不是正文页也不是列表页。
@@ -1722,7 +2015,27 @@ export class MinimalAgent {
       : "";
     const extraNotes = [shellNote, shellHostNote, subjectMismatchNote, columnNote, yearNote, offSubjectNote, profileNote]
       .filter((item) => item.length > 0);
-    const finalText = extraNotes.length > 0 ? `${text}\n\n${extraNotes.join("\n\n")}` : text;
+
+    // 记账：工具返回什么就记什么，落笔后靠它核对“这一行有没有出处”
+    const citation = outcome.citations?.[0];
+    this.ledger.add({
+      url: citation?.url ?? String(args.url ?? ""),
+      title: citation?.title ?? "",
+      text: outcome.text,
+      kind: call.name === "web_search" ? "search" : meta.kind === "table" || meta.kind === "list" ? "table" : "page",
+    });
+    // 材料自报的行数：read_page 会把“这个表/清单一共多少行”带回来，
+    // 记下最大值，落笔时用它判断“已经抓到的行有没有全写进去”。
+    const observed = Number(meta.total ?? 0);
+    if (Number.isFinite(observed) && observed > this.observedRows) this.observedRows = observed;
+
+    // 指令层披露：阶段指令只在“进入这一阶段”的那一条结果后面附一次，
+    // 让模型在最需要的时候看到“现在该干什么”，而不是在系统提示里堆十条规则。
+    const stageHint = this.phase.instruction.length > 0 && this.phaseAnnounced !== this.phase.id
+      ? (this.phaseAnnounced = this.phase.id, this.phase.instruction)
+      : "";
+
+    const finalText = [text, ...extraNotes, stageHint].filter((item) => item.length > 0).join("\n\n");
 
     const usable = meta.usable !== false;
     // 被风控/全后端失败的检索没有换来任何信息，不该占用检索额度
@@ -2070,15 +2383,24 @@ export class MinimalAgent {
     const ctx: ToolContext = { deadline, signal: controller.signal, log };
 
     // 已判定为反爬/登录墙的域名：先给一次“换通道”的机会，救不回来才跳过
-    if (tool.name === "web_fetch") {
+    // （读正文与读结构共用同一个抓取层，所以两条路共用同一份拉黑结论）
+    if (tool.name === "web_fetch" || tool.name === "read_page") {
       const host = hostOfUrl(String(args.url ?? ""));
       const dead = this.deadHosts.get(host);
       if (dead !== undefined) {
         const remaining = deadline - Date.now();
-        // 拉黑判的是“直连读不到”，不是“换通道也读不到”：每个域名放行一次，
-        // 但剩余预算不够走过一次渲染抓取时就不再折腾，直接跳过。
-        if (!this.deadHostRetried.has(host) && remaining > DEAD_HOST_RETRY_RESERVE_MS) {
-          this.deadHostRetried.add(host);
+        /**
+         * 拉黑判的是“直连读不到”，不是“换通道也读不到”：每个域名放行一次，
+         * 但剩余预算不够走过一次渲染抓取时就不再折腾，直接跳过。
+         *
+         * 关键一条：**登录态变了，旧结论就该作废**。之前是匿名状态把它拉黑的，
+         * 现在配了这个域名的 Cookie，就必须再给一次机会——否则配了 cookie 也永远走不到那条路，
+         * 白名单等于形同虚设（实测：知乎被匿名失败锁死后，即使有登录态也不放行）。
+         */
+        const loginConfigured = (process.env.FETCH_COOKIES ?? "").toLowerCase().includes(host.replace(/^www\./, ""));
+        const retryKey = loginConfigured ? `${host}#login` : host;
+        if (!this.deadHostRetried.has(retryKey) && remaining > DEAD_HOST_RETRY_RESERVE_MS) {
+          this.deadHostRetried.add(retryKey);
           this.deadHosts.delete(host);
           this.shellHostHits.delete(host);
           notes.push(`反爬域名 ${host} 放行一次（改走渲染/代理通道）`);

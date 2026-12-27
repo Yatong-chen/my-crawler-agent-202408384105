@@ -38,6 +38,13 @@ export interface ToolDefinition {
   readonly description: string;
   /** OpenAI function calling 的 JSON Schema。 */
   readonly parameters: Readonly<Record<string, unknown>>;
+  /**
+   * 这个工具提供什么能力（"table"、"vision"……）。
+   *
+   * 渐进式披露靠它工作：Agent 拿到本题的输出契约后，只把“契约需要的能力”对应的工具
+   * 摆到模型面前。留空表示“任何题都可能要用”（检索、抓取这种基础设施），常驻披露。
+   */
+  readonly capabilities?: readonly string[];
   readonly handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<ToolOutcome>;
 }
 

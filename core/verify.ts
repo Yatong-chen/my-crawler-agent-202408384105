@@ -437,7 +437,33 @@ export function extractEvidenceAnswer(question: string, evidence: readonly strin
     if (first !== undefined) return first.iso;
   }
 
+  // 榜单/名单题：视觉读数已经把名单逐行抄成 `No.1 | 昵称 | 互动数:1676`，
+  // 但收口那一轮被网关掐成空消息时，代码手上其实早就有答案——把第一名搬出来即可。
+  const ranked = topRankedName(question, haystack);
+  if (ranked.length > 0) return ranked;
+
   return "";
+}
+
+/**
+ * 从视觉读数的名单里取第一名（只认“多行名次表”，不认单行海报）。
+ *
+ * 榜单帖的截图会被读成若干行 `No.N | 名称 | 数值`；奖品海报也会写 No.1，但那一行是奖品
+ * （“正装粮2kg*1”），不是人名。所以这里要求：至少 3 行名次、题目问的是昵称/名称、取到的
+ * 值不带数量单位——三条都满足才当答案，否则宁可返回空串交给上层写“无法确认”。
+ */
+function topRankedName(question: string, haystack: string): string {
+  const asksName = /昵称|名称|名字|叫什么|是谁|哪位|用户名|账号|得主|获奖者/.test(question);
+  const asksTop = /第一|榜首|冠军|No\.?\s*1|TOP\s*1|排名最前/i.test(question);
+  if (!asksName || !asksTop) return "";
+  const rows = [...haystack.matchAll(/^\s*(?:No\.?\s*(\d{1,2})|第\s*(\d{1,2})\s*名)\s*[|｜]\s*([^|｜\n]{2,40})/gim)];
+  if (rows.length < 3) return "";
+  const top = rows.find((row) => Number(row[1] ?? row[2]) === 1);
+  if (top === undefined) return "";
+  const name = top[3].trim().replace(/\s+/g, " ");
+  if (/不清|未标注|奖品|详见/.test(name)) return "";
+  if (/\d\s*(kg|g|ml|元|份|个|袋|包|瓶)|[*×]\s*\d/i.test(name)) return "";
+  return name;
 }
 
 /**

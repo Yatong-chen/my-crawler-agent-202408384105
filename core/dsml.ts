@@ -191,9 +191,15 @@ function parseJsonToolCalls(text: string): RecoveredCall[] {
 /**
  * 去掉正文里的调用标记，留下真正的文字。
  * 标记之后的内容一律丢弃：那通常是模型在“模拟”工具返回，混进答案只会判错。
+ *
+ * keepLines：形状由调用方的输出契约决定。
+ *   - false（单值题）：所有空白压成一个空格，答案落成一行；
+ *   - true（清单/表格题）：只压行内空白，行与行原样保留——
+ *     原来这里无条件 `.replace(/\s+/g, " ")`，整张表会被压成一行，判分按行比对时等于零分。
  */
-export function stripToolCallMarkup(text: string): string {
+export function stripToolCallMarkup(text: string, options: { keepLines?: boolean } = {}): string {
   if (text.length === 0) return "";
+  const keepLines = options.keepLines === true;
   const normalized = canonicalize(text);
   const markCut = normalized.indexOf(MARK);
   const bare = BARE_MARKUP.exec(normalized);
@@ -201,11 +207,17 @@ export function stripToolCallMarkup(text: string): string {
   if (markCut >= 0) cut = markCut;
   if (bare !== null && bare.index < cut) cut = bare.index;
   const head = normalized.slice(0, cut);
-  return head
+  const filler = keepLines ? "" : " ";
+  const stripped = head
     // 顺手清掉残留的伪标签（`<|tool_calls|>`、`invoke` 尾巴）
-    .replace(/[＜<]\s*[\/／]?\s*[|｜]{1,4}[^>]{0,40}[|｜]{1,4}\s*[＞>]?/g, " ")
-    .replace(INVOKE_END_RE, " ")
-    .replace(PARAM_RE, " ")
-    .replace(/\s+/g, " ")
+    .replace(/[＜<]\s*[\/／]?\s*[|｜]{1,4}[^>]{0,40}[|｜]{1,4}\s*[＞>]?/g, filler)
+    .replace(INVOKE_END_RE, filler)
+    .replace(PARAM_RE, filler);
+  if (!keepLines) return stripped.replace(/\s+/g, " ").trim();
+  return stripped
+    .split("\n")
+    .map((line) => line.replace(/[ \t\u00a0\u3000]+/g, " ").trim())
+    .filter((line) => line.length > 0)
+    .join("\n")
     .trim();
 }

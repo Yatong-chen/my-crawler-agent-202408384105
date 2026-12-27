@@ -72,28 +72,23 @@ function parseArgs(argv: string[]): RunnerArgs {
 const args = parseArgs(process.argv.slice(2));
 const startAt = Date.now();
 /**
- * 单题预算，按题型分三档：
- *
- * - 带图片的题：平台的启动预检（image-001）给的是 60s 硬上限，超时直接终止、整轮跑不起来，
- *   所以压到 44s（进程整体约 48~50s，留安全余量）。
- * - 图表题（题干要逐点读图表/曲线高低）：答案只在像素里，得先抓页面、再读整图、
- *   必要时切块复核，2~4 次视觉调用每次 3~15s，48s 档根本不够——实测就是
- *   “抓对了页面、也认对了图，但读数还没回来就到点收口”。
- *   平台文本题上限 180s，这里给 110s（含 12s 收尾余量，总时长仍压在 130s 内）。
- * - 其余纯文本题：实测把预算从 36s 放到 100s 并没有多对一题——多出来的时间全花在
- *   “检索被拦→换词再搜”的循环里。给 58s，既留出读正文/翻页的余量，又把整轮时长压回 16 分钟上下。
+ * 单题预算。平台 final2024-bench 每题给 180s（跑分界面写的是“限时 180 s”），
+ * 而早期 websearch-bench 的文本题实测在 38~40s 就被收掉——所以这里按“平台给多少就用多少”留足余量：
+ * 文本题 165s（Agent 150s），图表/带图的题同样 165s（视觉调用在平台网关上单张要 7~19s）。
+ * 早先把文本题压到 46s，是给 websearch-bench 调的；对着“列全部世界遗产并给出地点/类型/面积/年份”
+ * 这种题，46s 只够搜两三次，最后只能交“无法确认”。
  */
 const hasImage = hasImageAttachments(args.prompt);
 const chartLike = !hasImage && CHART_QUESTION.test(args.prompt);
 const budgetMs = hasImage
-  ? clamp(Number(process.env.AGENT_BUDGET_MS ?? 44_000), 12_000, 52_000)
-  : clamp(Number(process.env.AGENT_BUDGET_MS ?? (chartLike ? 110_000 : 58_000)), 12_000, 150_000);
+  ? clamp(Number(process.env.AGENT_BUDGET_MS ?? 165_000), 12_000, 175_000)
+  : clamp(Number(process.env.AGENT_BUDGET_MS ?? (chartLike ? 160_000 : 165_000)), 12_000, 175_000);
 /**
  * 平台比我们配的预算更早掐断：6 道题的原始 trace 里，进程在 43s / 52s / 55s / 56s / 62s 就没了，
  * 工具调用发出去了、结果永远收不到，Trace 里就是“未收到工具结果”+ 零分。
  * 所以真正交给 Agent 的预算要提前一截，保证 <hb_result> 一定在平台超时之前打出来。
  */
-const platformMarginMs = hasImage ? 6_000 : chartLike ? 12_000 : 10_000;
+const platformMarginMs = hasImage ? 15_000 : chartLike ? 15_000 : 15_000;
 const agentBudgetMs = Math.max(10_000, budgetMs - platformMarginMs);
 const tracePath = path.resolve(process.env.HB_TRACE_PATH ?? "agent_trace.jsonl");
 const trace = new TraceRecorder(tracePath);
@@ -135,7 +130,8 @@ function finalize(answer: string): void {
   clearInterval(keepAlive);
 
   // 交卷前最后一道清洗：工具调用标记、计划句、空串都不许当答案交上去
-  const cleaned = stripToolCallMarkup(answer).trim();
+  // 出口这道清洗不能压掉换行：答案本来就是多行时（清单/表格），压成一行等于把表毁了
+  const cleaned = stripToolCallMarkup(answer, { keepLines: answer.includes("\n") }).trim();
   let text = cleaned.length > 0 ? cleaned : answer.trim();
   if (text.length === 0 || isNonAnswer(text)) {
     // 先退回模型此前说过的短答，再从材料里抽一个可核对的字面值，最后才认输
@@ -192,7 +188,7 @@ setTimeout(() => {
   // 看门狗只负责“别被平台杀掉”，答案尽量用已经拿到的最可信候选，而不是致歉文本
   const rescued = currentAnswer.trim().length > 0 ? currentAnswer : (agent?.literalAnswer() ?? "");
   finalize(rescued.length > 0 ? rescued : "无法确定");
-}, agentBudgetMs + 1_000);
+}, agentBudgetMs + 3_000);
 // 注意：这里不能 unref()，否则事件循环可能在 finalize 之前收摊（exit code 13 就是这么来的）
 
 /**
