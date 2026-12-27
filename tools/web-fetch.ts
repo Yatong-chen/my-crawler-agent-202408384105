@@ -27,6 +27,14 @@ import {
 import { extractPdfText } from "./pdf.ts";
 import { firecrawlMode, firecrawlScrape, hasFirecrawl, markdownToText } from "./firecrawl.ts";
 import { rankImagesByRelevance } from "./vision.ts";
+import {
+  type ChannelVerdict,
+  describeVerdict,
+  hostOfUrl,
+  looksLikeChallenge,
+  recordOutcome,
+  skipReason,
+} from "../core/channel.ts";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_CHARS = 3_000;
@@ -104,25 +112,16 @@ function stripSidebarSections(text: string): { text: string; removed: number } {
 }
 
 /**
- * 已知登录墙/强反爬站点：直接抓只会拿到 403 或空壳，
- * 提前失败并提示换来源，别把时间预算耗在必然失败的一次请求上。
+ * 通道可用性：哪些域名不值得再试，由 channel 画像按“它自己上次回了什么”决定。
+ *
+ * 以前这里是一份写死的登录墙域名表（知乎/百科/小红书/豆瓣…）。那份表的两个毛病实测都遇到过：
+ * 表内的站点偶尔能读到公开部分，提前拒掉是白丢证据；表外的站点照样号验证码/403，
+ * 静态表永远追不上。现在只在画像里记着“硬拒过”时才提前失败。
  */
-const LOGIN_WALL_HOSTS: readonly RegExp[] = [
-  /(^|\.)zhihu\.com$/, /(^|\.)zhuanlan\.zhihu\.com$/,
-  /(^|\.)baike\.baidu\.com$/, /(^|\.)zhidao\.baidu\.com$/,
-  /(^|\.)weibo\.(com|cn)$/, /(^|\.)xiaohongshu\.com$/,
-  /(^|\.)douban\.com$/, /(^|\.)wenku\.baidu\.com$/,
-  /(^|\.)wenku\.so\.com$/,
-];
-
-function isLoginWall(url: string): boolean {
-  try {
-    const host = new URL(url).hostname.replace(/^www\./, "");
-    return LOGIN_WALL_HOSTS.some((pattern) => pattern.test(host));
-  } catch {
-    return false;
-  }
+function channelSkip(url: string): { verdict: ChannelVerdict; reason: string } | null {
+  return skipReason(url);
 }
+
 
 /**
  * 分享短链：App 内“分享”出来的地址（v.douyin.com/xxxx、t.cn/xxxx 这类）。
@@ -392,7 +391,39 @@ async function resolveEngineRedirectLink(
   }
 }
 
+/**
+ * 抓一页，并把“这个域名这次给了什么”记进通道画像。
+ *
+ * 记账放在最外层：内部分支有十几处 return，逐个埋点迟早漏；
+ * 结论只看 outcome 的“状态码 + 失败原文 + 是否拿到正文”，与具体走的是直连还是渲染无关。
+ */
 export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Promise<FetchOutcome> {
+  const outcome = await fetchPageInternal(rawUrl, options);
+  recordChannelOutcome(outcome);
+  return outcome;
+}
+
+/** 这次抓取该怎么记账。 */
+function recordChannelOutcome(outcome: FetchOutcome): void {
+  const host = hostOfUrl(outcome.finalUrl.length > 0 ? outcome.finalUrl : outcome.url);
+  if (host.length === 0) return;
+  if (outcome.ok) {
+    recordOutcome(host, "ok");
+    return;
+  }
+  const error = outcome.error ?? "";
+  const verdict: ChannelVerdict =
+    outcome.status === 429 ? "blocked"
+      : outcome.status === 401 || outcome.status === 403 || outcome.status === 412 || outcome.status === 451 ? "login-wall"
+        : /超时|timeout/i.test(error) ? "timeout"
+          : /验证码|人机验证|安全验证|访问验证|拦截/.test(error) ? "captcha"
+            : /空壳|JS 渲染壳/.test(error) ? "js-shell"
+              : "error";
+  // "error" 不入画像的可跳过档：404/参数错是单页问题，不代表整个域名不能用
+  recordOutcome(host, verdict, error);
+}
+
+async function fetchPageInternal(rawUrl: string, options: FetchOptions = {}): Promise<FetchOutcome> {
   let url = normalizeUrl(rawUrl);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
@@ -420,12 +451,17 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
    * 反而让“配了 cookie 也读不到”变成固定结论。带登录态就走正常抓取流程，给足时间。
    */
   const hasLoginCookie = cookieHeaderFor(url) !== null;
-  if (isLoginWall(url) && !hasLoginCookie) {
-    // 登录墙站点也先让 Firecrawl 试一次（它带渲染与住宅出口，偶尔能拿到公开可见部分）；
-    // 但只给 8 秒：这类站点大概率读不到，不能让它一次吃掉半题预算。
+  const known = hasLoginCookie ? null : channelSkip(url);
+  if (known !== null) {
+    // 画像里记着“硬拒/连续失败”的域名也先让 Firecrawl 试一次（它带渲染与住宅出口，
+    // 站点态度可能已经变了）；但只给 8 秒：这类站点大概率读不到，不能一次吃掉半题预算。
     const rescued = await rescue(url, maxChars, { ...options, timeoutMs: Math.min(timeoutMs, 8_000) });
     if (rescued !== null) return rescued;
-    return emptyOutcome(url, "该站点需要登录才能看内容（匿名访问必被拦），请改用搜索结果摘要或换其他来源站点");
+    return emptyOutcome(
+      url,
+      `${describeVerdict(known.verdict)}（本域名最近一次：${known.reason}）。`
+        + "这不是换 id/换路径能解决的：用原标题整串加引号再检索一次去找镜像页，或换同主题的其它来源。",
+    );
   }
 
   if (isSearchPage(url)) {
@@ -487,6 +523,15 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
     if (looksLikeErrorPage(extracted.text)) {
       return {
         ...emptyOutcome(url, "这个地址返回的是“页面不存在/已迁移”的错误页，不是目标正文。请回到搜索结果换一条真实链接，或走站点自己的公告列表页找确切地址。"),
+        status: response.status,
+        finalUrl: response.finalUrl,
+      };
+    }
+    // 验证/拦截页披着 200：正文写的是“请完成验证/请开启 JS/访问过于频繁”，一个字都不是公告正文。
+    // 不判失败，模型就会把“请完成安全验证”当成披露内容去读，得出“公告里没有这个数”的结论。
+    if (looksLikeChallenge(extracted.title) || (extracted.text.length < 800 && looksLikeChallenge(extracted.text))) {
+      return {
+        ...emptyOutcome(url, "该站点对匿名抓取返回了验证码/人机验证页（不是正文）：换来源，或拿原标题去搜别的域名下的镜像页"),
         status: response.status,
         finalUrl: response.finalUrl,
       };
@@ -1840,7 +1885,7 @@ export const webFetchTool: ToolDefinition = {
         text: [
           `抓取失败：${page.error ?? "未知原因"}`,
           `URL: ${url}`,
-          "换路建议：换成同一主题的第三方来源（新闻、公众号文章、百科、论坛整理帖），或先用 web_search 加 site:域名 限定站点；登录墙站点（知乎、百度百科、小红书、豆瓣）不要反复试。",
+          "换路建议：别再在这个地址上换参数重试。同一内容通常还有别的域名整篇转载/镜像：把原标题（人名、账号名、日期、栏目名这些原样保留）整串加引号，用 web_search 再搜一次，取另一个域名下与你标题对得上的那一页——正文和配图往往一起搬过去了；也可以换同主题的新闻、公众号文章、论坛整理帖。",
         ].join("\n"),
         citations: [],
         meta: { ok: false, status: page.status, error: page.error },
