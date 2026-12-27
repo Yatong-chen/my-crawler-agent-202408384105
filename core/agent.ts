@@ -1700,6 +1700,36 @@ export class MinimalAgent {
    * 证据数组里存的是全文，收口兜底和数值核对不受影响。
    */
   /**
+   * 同一主体的同一字段只查一次。
+   *
+   * 同一个人的“学历”“本科”“毕业”在检索式里是三次不同查询，其实是一个字段：
+   * 实测一道三人题把十次额度全花在重复搜同一个人身上，最后只答出一个人。
+   * 判据只取检索式里的字段词和主体指纹，不认答案，也不维护人名名单。
+   */
+  private duplicateField(query: string): string | null {
+    const fieldPattern = /学历|任职|职位|职称|年龄|身高|籍贯|出生|所在地|职业|毕业|院校|专业|粉丝|面积|年份|价格|数量|收入/g;
+    const generic = /官网|简介|百科|资料|介绍|是谁|多少|信息|个人|主页|老师|教师|学校|大学|学院|新闻|视频|抖音|微博/g;
+    const fingerprint = (text: string): { field: string | null; subject: string } => {
+      const fields = new Set(text.match(fieldPattern) ?? []);
+      const stripped = text
+        .replace(fieldPattern, "")
+        .replace(generic, "")
+        .replace(/[\s"'“”、,，.。:：]/g, "");
+      return { field: fields.size === 1 ? [...fields][0] : null, subject: stripped.slice(0, 6) };
+    };
+    const current = fingerprint(query);
+    if (current.field === null || current.subject.length < 2) return null;
+    for (const previous of this.searchQueries) {
+      const other = fingerprint(previous);
+      if (other.field !== current.field || other.subject.length < 2) continue;
+      if (other.subject.includes(current.subject) || current.subject.includes(other.subject)) {
+        return current.field;
+      }
+    }
+    return null;
+  }
+
+  /**
    * 压缩时保留“骨架”而不是掐头。
    *
    * 掐头会把榜单行、面积、日期、人数这类真正用来判分的东西切在门外：实测一道三人信息题
@@ -1976,6 +2006,20 @@ export class MinimalAgent {
             "改成从题目出发的检索：用人名/机构/榜单名/年月等题面实体组词，标点去掉、加“官网/名单/公告/百科”等限定词；同一批实体换两三种说法都可以，但不能用答案。",
           ].join("\n"),
           "反向检索被拦截",
+        );
+      }
+      // 同一主体的同一字段只查一次：再搜不会多出正文，只会把额度耗在重复劳动上
+      const repeatedField = this.duplicateField(query);
+      if (repeatedField !== null) {
+        this.gateStreak += 1;
+        return gate(
+          [
+            `“${repeatedField}”这件事你已经查过了（历史检索式里有同类查询），再搜不会多出新的正文。`,
+            this.candidateUrls.length > 0
+              ? ["还没打开过的候选链接：", this.candidateList(4), "请用 web_fetch 打开其中一条，或改查题面里另一个主体。"].join("\n")
+              : "请改查题面里另一个主体，或直接用已抓到的材料作答。",
+          ].join("\n"),
+          "重复检索被拦截",
         );
       }
       this.gateStreak = 0;
