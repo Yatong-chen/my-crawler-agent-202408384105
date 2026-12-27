@@ -1699,6 +1699,28 @@ export class MinimalAgent {
    * 工具结果累计超过软上限时，把最早那几条压成摘要，保留开头几行（标题/URL/日期通常都在开头）。
    * 证据数组里存的是全文，收口兜底和数值核对不受影响。
    */
+  /**
+   * 压缩时保留“骨架”而不是掐头。
+   *
+   * 掐头会把榜单行、面积、日期、人数这类真正用来判分的东西切在门外：实测一道三人信息题
+   * 压缩了 6 次，账本里躺着 4000 字正文，模型手上却什么都没有，最后只能交“无法确认”。
+   * 留下的东西是通用判据——首段（交代是谁、在哪）+ 所有含数字的行（数值型事实几乎都长这样），
+   * 不针对任何题型；正文本身仍在账本里，核对与兜底不受影响。
+   */
+  private compactSkeleton(content: string, limit: number): string {
+    if (content.length <= limit) return content;
+    const head = content.slice(0, limit);
+    const numeric = content
+      .split(/\n+/)
+      .filter((line) => /\d/.test(line) && line.trim().length > 0 && line.length <= 200)
+      .slice(0, 12);
+    const tail =
+      numeric.length > 0
+        ? `\n…（此处已压缩；以下是该页含数字的原句，需要在正文里核原句可用 read_page 重取该 URL，系统有缓存）\n${numeric.join("\n")}`
+        : "\n…（此处已压缩；该页正文仍在本轮证据账本里，落笔核对不受影响）";
+    return `${head}${tail}`;
+  }
+
   private compactConversation(conversation: Record<string, unknown>[]): void {
     const indexes: number[] = [];
     let total = 0;
@@ -1715,11 +1737,10 @@ export class MinimalAgent {
       const message = conversation[index];
       const content = message.content;
       if (typeof content !== "string" || content.length <= COMPACTED_TOOL_CHARS) continue;
-      conversation[index] = {
-        ...message,
-        content: `${content.slice(0, COMPACTED_TOOL_CHARS)}\n…（较早的工具结果已压缩，完整内容不再重复；如需原句请重新抓取该页）`,
-      };
-      total -= content.length - COMPACTED_TOOL_CHARS;
+      const compacted = this.compactSkeleton(content, COMPACTED_TOOL_CHARS);
+      if (compacted.length >= content.length) continue;
+      conversation[index] = { ...message, content: compacted };
+      total -= content.length - compacted.length;
       if (total <= CONTEXT_TOOL_CHARS) break;
     }
     this.compactedAt += 1;
