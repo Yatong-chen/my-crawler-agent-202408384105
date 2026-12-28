@@ -18,11 +18,13 @@ const MAX_BYTES = 4 * 1024 * 1024;
  *
  * 实测（final2024 图文题，两次续跑）：把原图 base64 塞进请求体后，网关那一头整段挂住不返回，
  * 本题 token 一直不结算，平台按「Token 用量异常或尚未结算」拒收，整题预算被吃光。
- * 所以大图先等比缩到长边 1024、转成 JPEG 再送；缩不了就不送图——
+ * 所以大图先等比缩到长边 1600（保住图表/表格里的小字）、转成 JPEG 再送；
+ * 1600 仍然超体积就退到 1024；都超就干脆不送图——
  * 少一张图顶多答错一题，把题卡死是整轮都推不动。
  */
 const MAX_SEND_BYTES = 700 * 1024;
-const SHRINK_MAX_EDGE = 1024;
+/** 缩图阶梯：先 1600 保住小字，仍超体积才退 1024。 */
+const SHRINK_MAX_EDGES: readonly number[] = [1600, 1024];
 
 export function hasImageAttachments(query: string): boolean {
   return collectImageUrls(query).length > 0;
@@ -108,28 +110,31 @@ async function toDataUrl(url: string, timeoutMs: number): Promise<string | null>
 
 /**
  * 把要送进网关的图片压到可传输体积。
- * 小图原样返回；大图用 Pillow 等比缩到长边 SHRINK_MAX_EDGE 并转 JPEG。
- * 缩不动（没有 Pillow / 解码失败 / 缩完仍然过大）就返回 null，调用方据此放弃这张图。
+ * 小图原样返回；大图用 Pillow 按 SHRINK_MAX_EDGES 逐级等比缩并转 JPEG，取第一个不超体积的档。
+ * 缩不动（没有 Pillow / 解码失败 / 每档都仍然过大）就返回 null，调用方据此放弃这张图。
  */
 export async function shrinkForGateway(
   bytes: Buffer,
   type: string,
 ): Promise<{ readonly bytes: Buffer; readonly type: string } | null> {
   if (bytes.byteLength <= MAX_SEND_BYTES) return { bytes, type };
-  const smaller = await runPythonShrink(bytes);
-  if (smaller === null || smaller.byteLength === 0 || smaller.byteLength > MAX_SEND_BYTES) return null;
-  return { bytes: smaller, type: "image/jpeg" };
+  for (const edge of SHRINK_MAX_EDGES) {
+    const smaller = await runPythonShrink(bytes, edge);
+    if (smaller === null || smaller.byteLength === 0) return null;
+    if (smaller.byteLength <= MAX_SEND_BYTES) return { bytes: smaller, type: "image/jpeg" };
+  }
+  return null;
 }
 
 /** 用 python3 + Pillow 缩图：stdin 进原图，stdout 出 JPEG。 */
-function runPythonShrink(bytes: Buffer): Promise<Buffer | null> {
+function runPythonShrink(bytes: Buffer, maxEdge: number): Promise<Buffer | null> {
   const script = [
     "import io,sys",
     "from PIL import Image",
     "data=sys.stdin.buffer.read()",
     "im=Image.open(io.BytesIO(data))",
     "im=im.convert('RGB')",
-    `im.thumbnail((${SHRINK_MAX_EDGE},${SHRINK_MAX_EDGE}))`,
+    `im.thumbnail((${maxEdge},${maxEdge}))`,
     "o=io.BytesIO()",
     "im.save(o,'JPEG',quality=82)",
     "sys.stdout.buffer.write(o.getvalue())",

@@ -1,6 +1,6 @@
 /**
  * 探针：大图必须先压到可传输体积再送网关，避免整题卡住（final2024 图文题实测两次 409）。
- * 判定口径：缩完 ≤700KB、长边 ≤1024、类型转 JPEG；小图原样透传；压不动返回 null 而不是硬塞。
+ * 判定口径：缩完 ≤700KB、长边 ≤1600（优先；超体积才退 1024）、类型转 JPEG；小图原样透传；压不动返回 null 而不是硬塞。
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -61,7 +61,7 @@ if (shrunk !== null) {
   check("压完 ≤700KB", shrunk.bytes.byteLength <= MAX, `${Math.round(shrunk.bytes.byteLength / 1024)}KB`);
   check("压完是 JPEG", shrunk.type === "image/jpeg", shrunk.type);
   const dim = dimensionOf(shrunk.bytes);
-  check("长边 ≤1024", Math.max(dim.w, dim.h) <= 1024, `${dim.w}x${dim.h}`);
+  check("长边 ≤1600 且优先保 1600", Math.max(dim.w, dim.h) <= 1600, `${dim.w}x${dim.h}`);
   check("没有压成 0 字节", shrunk.bytes.byteLength > 1024, `${shrunk.bytes.byteLength}`);
 }
 

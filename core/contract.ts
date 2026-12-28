@@ -264,10 +264,12 @@ export function expectedOutputTokens(contract: TaskContract): number {
  * 10~15s，留 55s 等于把三成预算锁死：模型明明还有“补 5 行/补一列”的机会，却被落笔线挡住，
  * 工具调用被拒（trace 里就是“回复到达时仅剩 56s，本轮工具调用不执行”）。
  * 改成 12ms/token + 8s 组织时间，夹在 8~40s——留够写，又不至于把取证提前掐死。
+ * 平台网关把这条前提推翻了：一次调用实测 20~55s，留 8s 等于让最后一次作答在半空被 abort。
+ * 现在夹在 30~45s（对齐网关单次调用耗时），仍由总预算的 40% 兜底。
  */
 export function answerReserveMs(contract: TaskContract): number {
-  const raw = expectedOutputTokens(contract) * 12 + 8_000;
-  return Math.min(40_000, Math.max(8_000, raw));
+  const raw = expectedOutputTokens(contract) * 12 + 12_000;
+  return Math.min(45_000, Math.max(30_000, raw));
 }
 
 /** 把契约渲染成系统提示里的一段：格式要求由题面解析结果生成，不是另写一套死提示词。 */
