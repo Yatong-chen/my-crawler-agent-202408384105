@@ -3,6 +3,8 @@
  * 作为多模态 content 一起交给模型。视觉不可用时会自动退回纯文本。
  */
 
+import { execFile } from "node:child_process";
+
 export type ContentPart =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "image_url"; readonly image_url: { readonly url: string } };
@@ -11,6 +13,16 @@ const IMAGE_MARKDOWN = /!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/g;
 const IMAGE_LINK = /\[[^\]]*\]\((https?:\/\/[^\s)]+\.(?:png|jpe?g|webp|gif|bmp))(?:\?[^\s)]*)?\)/gi;
 const MAX_IMAGES = 3;
 const MAX_BYTES = 4 * 1024 * 1024;
+/**
+ * 真正送进网关的图片体积上限。
+ *
+ * 实测（final2024 图文题，两次续跑）：把原图 base64 塞进请求体后，网关那一头整段挂住不返回，
+ * 本题 token 一直不结算，平台按「Token 用量异常或尚未结算」拒收，整题预算被吃光。
+ * 所以大图先等比缩到长边 1024、转成 JPEG 再送；缩不了就不送图——
+ * 少一张图顶多答错一题，把题卡死是整轮都推不动。
+ */
+const MAX_SEND_BYTES = 700 * 1024;
+const SHRINK_MAX_EDGE = 1024;
 
 export function hasImageAttachments(query: string): boolean {
   return collectImageUrls(query).length > 0;
@@ -84,10 +96,57 @@ async function toDataUrl(url: string, timeoutMs: number): Promise<string | null>
 
     const buffer = Buffer.from(await response.arrayBuffer());
     if (buffer.byteLength === 0 || buffer.byteLength > MAX_BYTES) return null;
-    return `data:${type};base64,${buffer.toString("base64")}`;
+    const sent = await shrinkForGateway(buffer, type);
+    if (sent === null) return null;
+    return `data:${sent.type};base64,${sent.bytes.toString("base64")}`;
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * 把要送进网关的图片压到可传输体积。
+ * 小图原样返回；大图用 Pillow 等比缩到长边 SHRINK_MAX_EDGE 并转 JPEG。
+ * 缩不动（没有 Pillow / 解码失败 / 缩完仍然过大）就返回 null，调用方据此放弃这张图。
+ */
+export async function shrinkForGateway(
+  bytes: Buffer,
+  type: string,
+): Promise<{ readonly bytes: Buffer; readonly type: string } | null> {
+  if (bytes.byteLength <= MAX_SEND_BYTES) return { bytes, type };
+  const smaller = await runPythonShrink(bytes);
+  if (smaller === null || smaller.byteLength === 0 || smaller.byteLength > MAX_SEND_BYTES) return null;
+  return { bytes: smaller, type: "image/jpeg" };
+}
+
+/** 用 python3 + Pillow 缩图：stdin 进原图，stdout 出 JPEG。 */
+function runPythonShrink(bytes: Buffer): Promise<Buffer | null> {
+  const script = [
+    "import io,sys",
+    "from PIL import Image",
+    "data=sys.stdin.buffer.read()",
+    "im=Image.open(io.BytesIO(data))",
+    "im=im.convert('RGB')",
+    `im.thumbnail((${SHRINK_MAX_EDGE},${SHRINK_MAX_EDGE}))`,
+    "o=io.BytesIO()",
+    "im.save(o,'JPEG',quality=82)",
+    "sys.stdout.buffer.write(o.getvalue())",
+  ].join("\n");
+  return new Promise((resolve) => {
+    execFile(
+      process.env.SHRINK_PYTHON_BIN ?? "python3",
+      ["-c", script],
+      { encoding: "buffer", maxBuffer: 8 * 1024 * 1024, timeout: 20_000 },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(null);
+          return;
+        }
+        const out = stdout as unknown as Buffer;
+        resolve(Buffer.isBuffer(out) && out.byteLength > 0 ? out : null);
+      },
+    ).stdin?.end(bytes);
+  });
 }
