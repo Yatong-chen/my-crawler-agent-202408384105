@@ -73,6 +73,19 @@ const ANSWER_TURN_RESERVE_MS = 11_000;
 const VISION_READ_CEILING_MS = VISION_CALL_CEILING_MS;
 /** 作答前自检最多打回几次：一次是核对，两次是补证据，再多就只是在烧预算。 */
 const MAX_SELF_CHECK = 2;
+/**
+ * 放弃措辞最多打回两次，但第二次不许再开工具轮。
+ *
+ * 只留一次额度试过：复跑三道真题里有一次本来能写出两个作者名，因为少了第二次机会变成“无法确认”，
+ * 所以额度不退；浪费的其实是“第二次打回还带着一整轮检索/抓取”，一次 20 万 token 量级。
+ * 材料已经在上下文里，第二次复答只需要读材料，不需要再去网上跑一趟。
+ */
+const MAX_GIVEUP_SELF_CHECK = 2;
+
+/** 放弃措辞的打回额度：抽成纯函数，便于探针直接验。 */
+export function giveUpSelfCheckAllowed(done: number): boolean {
+  return done < MAX_GIVEUP_SELF_CHECK;
+}
 /** 拉黑域名“放行一次”的最低剩余预算：不够覆盖一次渲染抓取就别放行，直接跳过。 */
 const DEAD_HOST_RETRY_RESERVE_MS = 15_000;
 /**
@@ -501,6 +514,8 @@ export class MinimalAgent {
   private maxToolCalls = MAX_TOOL_CALLS;
   /** 本题的检索额度：清单题要按国家/年份分头查，10 次不够。 */
   private maxSearches = MAX_SEARCH_CALLS;
+  /** 本题已经因为“放弃措辞”打回过几次。 */
+  private giveUpChecks = 0;
   /** 本题单条工具结果进上下文的长度：表格页一截就只剩表头。 */
   private maxToolChars = MAX_TOOL_RESULT_CHARS;
   /** 本题的答案长度上限。 */
@@ -644,6 +659,7 @@ export class MinimalAgent {
     this.finalOnly = finalOnly;
     // 一题一次判定：这个开关只在本题内有效，换题必须重新归零
     this.evidenceFailed = false;
+    this.giveUpChecks = 0;
     /**
      * 第一步永远是“读题得契约”：形状、列、缺值写法、条目量级、需要哪些能力，全部来自题面。
      * 后面的工具披露、时间预算、答案整形、交卷校验都只读这一份契约，不再各自判断题型。
@@ -1044,7 +1060,13 @@ export class MinimalAgent {
           && selfChecks < MAX_SELF_CHECK
           && !this.finalOnly
           && deadline - Date.now() > SELF_CHECK_MIN_REMAIN_MS
+          && !(isPlaceholderAnswer(draft) && !giveUpSelfCheckAllowed(this.giveUpChecks))
         ) {
+          if (isPlaceholderAnswer(draft)) {
+            this.giveUpChecks += 1;
+            // 第二次还是放弃措辞：材料已经在上下文里，只读材料复答，不再开工具轮
+            if (this.giveUpChecks >= MAX_GIVEUP_SELF_CHECK) this.toolsDisabled = true;
+          }
           selfChecks += 1;
           // 时间不够再开新检索了：只让它在已有材料里核对，避免又发起一轮注定跑不完的搜索
           const lowBudget = deadline - Date.now() < 26_000;
