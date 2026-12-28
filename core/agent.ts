@@ -35,7 +35,7 @@ import {
   readContract,
   type TaskContract,
 } from "./contract.ts";
-import { accept, columnGaps, coverageHint, sufficiency } from "./acceptance.ts";
+import { accept, columnGaps, coverageHint, dropUngroundedSegments, sufficiency } from "./acceptance.ts";
 import { EvidenceLedger } from "./ledger.ts";
 import { capabilitiesFor, phaseAt, planFor, type Phase } from "./plan.ts";
 
@@ -440,6 +440,14 @@ export class MinimalAgent {
    */
   private bestDraft = "";
   /**
+   * 收口时验收判过“答案在材料里无出处”这件事，必须被记住。
+   *
+   * 判过之后答案会被换成一句如实说明，而那句话本身是“放弃措辞”，验收不再报错；
+   * 于是后面几层兜底会把“最像答案的草稿”又换回去——实测就这样把错答案顶回来了。
+   * 所以判定结果自己带开关，不靠事后重算一句已经换过的答案。
+   */
+  private evidenceFailed = false;
+  /**
    * 本轮的输出契约：形状、列、缺值写法、条目量级、需要的能力。
    * 它是本题唯一的“题型”来源——工具披露、时间预算、答案整形、交卷校验都读它。
    */
@@ -603,6 +611,8 @@ export class MinimalAgent {
     /** 平台下发“时间到了，只输出最终答案”时，退回一次工具轮 + 一次落笔，别再开新检索。 */
     const finalOnly = FINAL_ONLY_PROMPT.test(query);
     this.finalOnly = finalOnly;
+    // 一题一次判定：这个开关只在本题内有效，换题必须重新归零
+    this.evidenceFailed = false;
     /**
      * 第一步永远是“读题得契约”：形状、列、缺值写法、条目量级、需要哪些能力，全部来自题面。
      * 后面的工具披露、时间预算、答案整形、交卷校验都只读这一份契约，不再各自判断题型。
@@ -1187,6 +1197,9 @@ export class MinimalAgent {
     notes.push(
       `取证画像：检索 ${this.searchCount} 次 / 抓正文 ${this.fetchAttempts} 次 / 上下文压缩 ${this.compactedAt} 次 / 工具 ${this.toolCount} 次`,
     );
+    // 收口之前先过一遍段落出处：末轮“只读材料重答”写出来的补注（学名、原文）同样要核，
+    // 否则它会绕过验收直接进 finalize——那一轮只看形状，不看这些字在材料里有没有。
+    answer = this.groundAnswer(answer, notes);
     const settled = await this.finalize({
       conversation,
       answer,
@@ -1203,12 +1216,14 @@ export class MinimalAgent {
      * 所以收敛成一个开关：谁想动答案，先问 vetoed。
      */
     const evidenceVeto = (): boolean =>
-      accept(answer, this.contract, this.ledger).issues.some((issue) => issue.code === "unsupported-answer");
+      this.evidenceFailed || accept(answer, this.contract, this.ledger).issues.some((issue) => issue.code === "unsupported-answer");
     let vetoed = false;
 
     if (settled.length > 0) {
       if (settled !== answer) this.trace?.assistant(settled);
       answer = settled;
+      // 模型写的段先过出处核验，再进兜底链——兜底交的是材料里的写法，不在这一刀的范围内
+      answer = this.groundAnswer(answer, notes);
       vetoed = evidenceVeto();
     } else if (answer.trim().length === 0) {
       // 收口那一轮也可能被网关掐成空消息：这时不能交空字符串——平台侧会记成
@@ -1254,6 +1269,33 @@ export class MinimalAgent {
     const elapsedMs = Date.now() - startedAt;
     const unique = dedupeCitations(citations);
     return { answer: answer.trim(), citations: unique, steps, toolCalls, elapsedMs, notes };
+  }
+
+  /**
+   * 逐段核出处：把站不住的那几段剔掉，留下的段原样照抄材料里的写法。
+   *
+   * 放在“模型答复进来之后、保底层动手之前”。保底层（材料字面值、摘要日期、按对象拼日期）
+   * 交的都是材料里出现过的写法，本来就该放行；这一刀只管模型自己写的那些段——
+   * “俗名对、学名编”就是从这里过去的：只核首段，后面补注没人管。
+   * 剔完一段不剩，就按“无法确认”落盘，并把判定结果记进 evidenceFailed，别让后面又换回草稿。
+   */
+  private groundAnswer(answer: string, notes: string[]): string {
+    if (isNonAnswer(answer)) return answer;
+    const grounding = dropUngroundedSegments(answer, this.contract, this.ledger);
+    const before = answer.trim();
+    const after = grounding.kept.join("；");
+    if (grounding.dropped.length === 0 && after === before) return answer;
+    if (grounding.kept.length === 0) {
+      notes.push(`答案的每一段在材料里都找不到出处，已按“无法确认”落盘：${grounding.dropped.slice(0, 2).join("；")}`);
+      this.evidenceFailed = true;
+      return "无法确认";
+    }
+    if (grounding.dropped.length > 0) {
+      notes.push(`答案里有 ${grounding.dropped.length} 段在材料里找不到出处，已剔除：${grounding.dropped.slice(0, 3).join("；")}`);
+    } else {
+      notes.push("答案里的括号补注在材料里找不到出处，已只保留括号外那部分");
+    }
+    return after;
   }
 
   /**
@@ -1303,6 +1345,8 @@ export class MinimalAgent {
      */
     const unsupported = verdict.issues.some((issue) => issue.code === "unsupported-answer");
     if (unsupported) {
+      // 这个判定要留给出口开关用：换上的那句如实说明本身是放弃措辞，事后重算就查不出来了
+      this.evidenceFailed = true;
       notes.push("验收未通过：答案在材料里无出处，已改为如实说明");
       return "无法确认：检索到的页面里没有找到该问题的依据。";
     }

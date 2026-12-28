@@ -9,6 +9,7 @@
  */
 
 import { validateAnswer, type ContractIssue, type TaskContract } from "./contract.ts";
+import { isGiveUp } from "./answer.ts";
 import type { EvidenceLedger } from "./ledger.ts";
 
 export interface Acceptance {
@@ -77,6 +78,112 @@ function numericAnswerValues(value: string): number[] {
   return Number.isFinite(parsed) ? [parsed] : [];
 }
 
+/**
+ * 一段文字能不能在正文里站住。
+ *
+ * 出处核验不能按“整句逐字相等”判：材料里写 `来偷浮生的半日闲_`、页面上是「昵称：XXX」、
+ * 或答案带了书名号/引号，整句比对都会判成“无出处”，于是把本来答对的题交成白卷——这是假阴性。
+ * 所以用**连续子串窗口**：答案里只要有足够长的一段在材料中原样出现过，就算有出处。
+ * 阈值取答案长度的六成（至少 3 字），既容忍前后缀与标点差异，又不至于让“随便两个字”蒙过去。
+ * 出处只认正文页：检索摘要能挑 URL，但它自己不是证据。
+ */
+/**
+ * 一段里的“强 token”：长外文词、成句的中文词、长数字/小数。
+ *
+ * 为什么不能只靠子串窗口：模型常把材料改写成自己的格式——
+ * 材料写 `10^27 对应 ronna，符号 R`，答案写 `10^27：ronna，R`，整段子串一个都对不上，
+ * 于是有出处的段落被当成编造剔掉（冒烟集上实测掉了一题）。强 token 只管“名字和数”：
+ * 学名 Erinaceus 在材料里 0 次，就必须剔；ronna 在材料里有，就必须留。
+ */
+function strongTokens(text: string): string[] {
+  const latin = text.match(/[A-Za-z][A-Za-z'’-]{3,}/g) ?? [];
+  const cjk = text.match(/[\u4e00-\u9fa5]{3,}/g) ?? [];
+  const numbers = text.match(/\d{4,}|\d+\.\d+/g) ?? [];
+  return [...new Set([...latin, ...cjk, ...numbers].map((token) => token.toLowerCase()))];
+}
+
+function anchoredIn(text: string, ledger: EvidenceLedger): boolean {
+  const probe = text.replace(/\s+/g, " ").slice(0, 80);
+  // 单字豁免：“是/无/中”到处都能撞上，核了也没有区分度
+  if (probe.length < 2) return true;
+  /**
+   * 纯数值型答案改走数值核验：答案 26 与材料里的 0.26 是两个数，
+   * 子串窗口会把后者当前者的出处；反过来 573.3 与 573.30 是同一个数，子串又判不出。
+   * 百分数写成小数是同一个值（材料 0.03、答案 3%）；这条后门只给“答案自己带 %”的情况开——
+   * 反方向（答案 26、材料 0.26）正是要拦的假出处。
+   */
+  const numeric = numericAnswerValues(probe);
+  if (numeric.length > 0) {
+    const variants: number[][] = [numeric];
+    if (/[%％]/.test(probe)) variants.push(numeric.map((value) => value / 100));
+    return variants.some((values) => ledger.supportsNumberFromPage(values) !== null);
+  }
+  if (ledger.supportsFromPage(probe, 2) !== null) return true;
+  // 改写过的写法：整段子串对不上，但强 token 全都在材料里 → 算有出处
+  const strong = strongTokens(probe);
+  if (strong.length > 0 && strong.every((token) => ledger.supportsFromPage(token, 2) !== null)) return true;
+  const window = Math.min(probe.length, Math.max(3, Math.ceil(probe.length * 0.6)));
+  for (let start = 1; start + window <= probe.length; start += 1) {
+    if (ledger.supportsFromPage(probe.slice(start, start + window), 2) !== null) return true;
+  }
+  return false;
+}
+
+/** 答案里的“一个小问的答案”：按分号/句号切。顿号不切——“1、2 号钟”是一段，不是一个数一个数。 */
+export function answerSegments(answer: string): string[] {
+  return answer.split(/[；;。\n]+/).map((part) => part.trim()).filter((part) => part.length >= 2);
+}
+
+/**
+ * 一段的可用形态：原样 → 去括号补注 → 标点归一。
+ *
+ * 括号里常是“学名/原文/注释”这类补注：正文只说 hedgehogs，学名是模型自己的知识，
+ * 那一段就该只剩俗名。标点归一让“1、2 号钟”和“1,2 号钟”算同一段。
+ */
+function segmentForms(segment: string): string[] {
+  const stripped = segment.replace(/[（(][^）)]*[）)]/g, "").replace(/\s+/g, " ").trim();
+  const plain = segment.replace(/[、，]/g, ",").replace(/[。]/g, ".").replace(/\s+/g, " ").trim();
+  return [...new Set([segment, stripped, plain])].filter((form) => form.length >= 2);
+}
+
+/** 这一段能不能在正文里站住：任一形态有出处即可，返回站得住的写法。 */
+function anchoredForm(segment: string, ledger: EvidenceLedger): string | null {
+  for (const form of segmentForms(segment)) {
+    if (anchoredIn(form, ledger)) return form;
+  }
+  return null;
+}
+
+export interface SegmentGrounding {
+  /** 有出处的段（用站得住的写法，不做改写）。 */
+  readonly kept: readonly string[];
+  /** 找不到出处的段。 */
+  readonly dropped: readonly string[];
+}
+
+/**
+ * 逐段核出处：多小问的答案，每一段都要自己站得住。
+ *
+ * 实测 100+ 条轨迹里最危险的一种“答对”：段落在材料里全都有，答案却是几段拼的——
+ * 第一段有出处，后面的补注/第二个字段没人核，于是“俗名对、学名编”这种半编答案照样交出去。
+ * 判据仍然不看题目：这一段（或它去掉括号补注后的形态）在打开过的正文里出现过没有。
+ */
+export function dropUngroundedSegments(answer: string, contract: TaskContract, ledger: EvidenceLedger): SegmentGrounding {
+  const segments = answerSegments(answer);
+  // 清单题的每一行另有行级核验；“无法确认”这类放弃措辞没有段落可核
+  if (contract.shape === "list" || ledger.size === 0 || segments.length === 0 || isGiveUp(answer)) {
+    return { kept: segments, dropped: [] };
+  }
+  const kept: string[] = [];
+  const dropped: string[] = [];
+  for (const segment of segments) {
+    const form = anchoredForm(segment, ledger);
+    if (form === null) dropped.push(segment);
+    else kept.push(form);
+  }
+  return { kept, dropped };
+}
+
 export function accept(answer: string, contract: TaskContract, ledger: EvidenceLedger): Acceptance {
   const issues = [...validateAnswer(answer, contract)];
   const rows = rowsOf(answer);
@@ -102,47 +209,16 @@ export function accept(answer: string, contract: TaskContract, ledger: EvidenceL
    * 实测过一种最危险的“对”：一个微博昵称在 5 次工具结果全都不含该词的情况下被写进答案——
    * 那是模型凭训练记忆答的，看起来对，换一道没见过的题就崩。判据很朴素：答案主体在材料里出现过没有。
    * 不出现就不是检索得来的，先继续取证；真取不到就写“无法确认”，不拿印象冒充证据。
+   *
+   * 也不能只核第一段：多小问的答案常常第一段有出处、后面那几段没有——
+   * “hedgehog（Erinaceus europaeus）”里俗名在正文、学名是模型自己的知识，只核首段就会放行。
    */
-  if (contract.shape !== "list" && ledger.size > 0) {
-    /**
-     * 出处核验不能按“整句逐字相等”判。
-     *
-     * 材料里写 `来偷浮生的半日闲_`、页面上是「昵称：XXX」、或答案带了书名号/引号，
-     * 整句比对都会判成“无出处”，于是把本来答对的题交成白卷——这是假阴性，比记忆直答更亏。
-     * 所以退一步用**连续子串窗口**：答案里只要有足够长的一段在材料中原样出现过，就算有出处。
-     * 阈值取答案长度的六成（至少 3 字），既容忍前后缀与标点差异，又不至于让“随便两个字”蒙过去。
-     */
-    const firstLine = answer.split(/[；;。\n]+/).map((part) => part.trim()).find((part) => part.length >= 2) ?? answer.trim();
-    const probe = firstLine.replace(/\s+/g, " ").slice(0, 80);
-    const window = Math.min(probe.length, Math.max(3, Math.ceil(probe.length * 0.6)));
-    // 出处只认正文页：检索摘要能挑 URL，但它自己不是证据（摘要里有、正文没打开＝没有）。
-    // 短答案（“历史”“四川”“3%”）以前直接免检：2 字够不着 4 字门槛，摘要凑出来也能过。
-    // 现在正文类核验降到 2 字——单字仍豁免（“是/无”到处都能撞上），两字以上必须在打开过的正文里出现。
-    /**
-     * 纯数值型答案改走数值核验：答案 26 与材料里的 0.26 是两个数，
-     * 子串窗口会把后者当前者的出处；反过来 573.3 与 573.30 是同一个数，子串又判不出。
-     * 数值题不退回子串判法——否则等于没改。
-     */
-    const numeric = numericAnswerValues(firstLine);
-    let anchored = false;
-    if (numeric.length > 0) {
-      /**
-       * 百分数写成小数是同一个值：材料 `0.03`、答案 `3%`。
-       * 这条后门只给“答案自己带 %”的情况开——反方向（答案 26、材料 0.26）正是要拦的假出处。
-       */
-      const variants: number[][] = [numeric];
-      if (/[%％]/.test(firstLine)) variants.push(numeric.map((value) => value / 100));
-      anchored = variants.some((values) => ledger.supportsNumberFromPage(values) !== null);
-    } else {
-      anchored = probe.length > 0 && ledger.supportsFromPage(probe, 2) !== null;
-      for (let start = 1; !anchored && start + window <= probe.length; start += 1) {
-        anchored = ledger.supportsFromPage(probe.slice(start, start + window), 2) !== null;
-      }
-    }
-    if (probe.length >= 2 && !anchored) {
+  if (contract.shape !== "list" && ledger.size > 0 && !isGiveUp(answer)) {
+    const ungrounded = answerSegments(answer).filter((segment) => anchoredForm(segment, ledger) === null);
+    if (ungrounded.length > 0) {
       issues.push({
         code: "unsupported-answer",
-        detail: "答案这句话在已抓到的材料里找不到出处（多半是凭印象写的）：先打开含它的页面核对；核不到就写“无法确认”",
+        detail: `答案这些段在已抓到的材料里找不到出处（多半是凭印象写的）：${ungrounded.slice(0, 3).map((segment) => segment.slice(0, 20)).join("；")}——先打开含它的页面核对；核不到就删掉这段，别保留`,
       });
     }
   }
