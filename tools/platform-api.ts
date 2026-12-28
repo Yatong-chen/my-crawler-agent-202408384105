@@ -129,6 +129,8 @@ export async function fetchPlatformApi(
 }
 
 /** 从前 10 页里挑出该作者的榜单/活动帖（最多 4 条），用于帖子页的附带索引。 */
+const rankingCache = new Map<string, string[]>();
+
 async function authorRankingIndex(
   headers: Record<string, string>,
   timeoutMs: number,
@@ -137,13 +139,17 @@ async function authorRankingIndex(
   const authorMatch = /作者 uid：(\d{6,20})/.exec(postText);
   const authorId = authorMatch?.[1] ?? "";
   if (authorId.length === 0) return [];
+  // 同一个账号在一次运行里可能被开好几次帖：索引只扫一次，命中就缓存，
+  // 否则每次开帖都要串行抓十几页（实测首页抓取从 1s 涨到 5~6s，逼近工具 8s 上限）。
+  const cached = rankingCache.get(authorId);
+  if (cached !== undefined) return cached;
   // 真榜单（“榜单/名单/排名/排行”）和普通活动帖（抽奖、征集）分开收：
   // 只按时间倒序抓，前面全被抽奖帖占满，真正的月度榜单在第九页根本进不来。
   const RANK = /榜单|名单|排名|排行/;
   const KEY = /榜|名单|排名|排行|获奖|中奖|互动|征集|公告|招募|抽奖/;
   const rankHits: string[] = [];
   const otherHits: string[] = [];
-  for (let page = 1; page <= 15 && rankHits.length < 3; page += 1) {
+  for (let page = 1; page <= 12 && rankHits.length < 3; page += 1) {
     let list: Array<Record<string, unknown>> = [];
     try {
       const response = await fetch(`https://weibo.com/ajax/statuses/mymblog?uid=${authorId}&page=${page}`, {
@@ -169,7 +175,9 @@ async function authorRankingIndex(
       }
     }
   }
-  return [...rankHits, ...otherHits];
+  const result = [...rankHits, ...otherHits];
+  rankingCache.set(authorId, result);
+  return result;
 }
 
 /**
@@ -301,7 +309,7 @@ function renderMonthDigest(
       `正文：${cutChars(String(best.text_raw ?? best.text ?? "").replace(/\s+/g, " "), 100)}`,
     );
     if (pics.length > 0) {
-      lines.push(`配图 ${pics.length} 张，原图直链（可直接 read_chart 读）：`);
+      lines.push(`配图 ${pics.length} 张，原图直链（海报/奖品说明常在第 1 张，名次与昵称在后面的图；逐张 read_chart，读到 No.1 那一行再停）：`);
       for (const pic of pics.slice(0, 2)) lines.push(`- ${pic}`);
     } else {
       lines.push("这条没有配图，名单若在正文里就直接抄。");
@@ -328,7 +336,7 @@ function renderMonthDigest(
     }
   }
   lines.push("", "看某一条的全文：抓 https://weibo.com/<uid>/<mblogid>（uid 取时间线地址里的数字）。");
-  return { text: lines.join("\n"), title: `微博时间线 ${year}-${monthIndex}`, images: [] };
+  return { text: lines.join("\n"), title: `微博时间线 ${year}-${monthIndex}`, images: best === null ? [] : picUrls(best) };
 }
 
 /** 并发取 page..page+TIMELINE_SPAN-1，合成一份紧凑索引。 */

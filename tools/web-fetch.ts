@@ -1998,7 +1998,14 @@ export const webFetchTool: ToolDefinition = {
         return {
           text: `${api.text}\n\n来源：${platformHit.pageUrl}（经同域公开接口读取，不是页面壳）`,
           citations: [{ title: api.title, url: platformHit.pageUrl, siteName: null, snippet: null, publishedAt: null }],
-          meta: { ok: true, status: 200, via: "platform-api" },
+          meta: {
+            ok: true,
+            status: 200,
+            via: "platform-api",
+            // 平台页的配图登记成“正文图片”：榜单/名单常只在截图里，系统会自动逐张读（list 模式读 2 张），
+            // 不登记就只能靠模型自己想起来去读图——实测它常只读第 1 张海报就收笔。
+            ...(api.images.length > 0 ? { contentImages: api.images } : {}),
+          },
         };
       }
     }
