@@ -193,10 +193,13 @@ async function resolveShortLink(
 }
 
 /**
- * 站内搜索页：这些页面只有一堆链接，没有答案，抓下来纯浪费时间和额度，
- * 直接提示模型去抓具体的详情页。
+ * 索引/检索结果页：URL 形状就是“搜索式”（/search、/titlesearch、?q=…），不是在读一篇文章。
  *
- * 注意：栏目列表页（/list、/page/2）不再拦截——统计条数、列出某时间段全部
+ * 以前这类页一进来就判失败（“只有链接没有答案”），结果“答案在索引页后面一层”的题
+ * 全断在入口。现在的用法：判出形状后照常解析，抽得到条目就当入口用（渲染成候选清单
+ * 让模型挑详情页），抽不到条目才判失败，并说清是“缺查询参数”而不是“被站点拒绝”。
+ *
+ * 注意：栏目列表页（/list、/page/2）同样不拦截——统计条数、列出某时间段全部
  * 通知这类题，答案就在列表页本身，结构抽取会把它整理成“日期 + 标题 + 链接”。
  */
 const SEARCH_PAGE_PATTERNS: readonly RegExp[] = [
@@ -272,6 +275,13 @@ export interface FetchOutcome {
   readonly via: "direct" | "firecrawl" | "proxy" | "none";
   /** 页面结构（列表项/分页/文献元数据），列表页与论文页才有内容。 */
   readonly structure?: PageStructure;
+  /**
+   * 本页本身是索引/检索结果页（URL 形状就是搜索式，不是在读一篇文章）。
+   *
+   * 这种页的价值在于“它指向哪些详情页”，不在正文：正文常是栏目说明或空壳，
+   * 真正的答案在条目背后那一层。判据只看 URL 形状与条目规模，跟题目、站点无关。
+   */
+  readonly indexPage?: boolean;
   /** 页面内嵌的结构化数据（ld+json / __NEXT_DATA__）里抽出的键值，动态页常靠它给数据。 */
   readonly facts?: readonly string[];
   /** 页面里像图表/截图的图片（按面积与位置排序）。图表题的答案只在图片像素里。 */
@@ -464,9 +474,16 @@ async function fetchPageInternal(rawUrl: string, options: FetchOptions = {}): Pr
     );
   }
 
-  if (isSearchPage(url)) {
-    return emptyOutcome(url, "这是站内搜索页/列表页，里面只有链接没有答案。请改成抓取搜索结果里的具体详情页（公告正文、新闻正文、词条页）。");
-  }
+  /**
+   * 索引页不再当成死路。
+   *
+   * 以前这里直接 `return emptyOutcome("这是站内搜索页/列表页，里面只有链接没有答案")`，
+   * 结果凡是“答案在索引页后面一层”的题（公告库、新闻栏目、文献库、榜单页）全都断在这里：
+   * 工具明明能抽列表结构（见 extractStructure），却根本没进解析。
+   * 现在只记一个标记，照常解析；能不能用交给“有没有抽出条目”来判——
+   * 抽到条目就当索引用，一条都抽不出才判失败（并说清是哪种失败）。
+   */
+  const indexLike = isSearchPage(url);
 
   // PDF 走二进制通道 + 文本抽取，否则按 HTML 解析只会得到乱码
   if (/\.pdf(?:$|[?#])/i.test(url)) {
@@ -537,8 +554,9 @@ async function fetchPageInternal(rawUrl: string, options: FetchOptions = {}): Pr
       };
     }
     // 栏目列表页的段落正文常常只有一百来字，但列表项才是真正的内容：
-    // 只要抽到成规模的列表结构，就不算“正文过短”
-    const hasList = extracted.structure.items.length >= 5;
+    // 只要抽到成规模的列表结构，就不算“正文过短”。索引页的门槛更低——
+    // 它的正文本来就只有条目和栏目说明，抽到一条就说明这页是能用的入口。
+    const hasList = extracted.structure.items.length >= (indexLike ? 1 : 5);
     // HTML 很大、抽出的正文却极少：这是 JS 壳的典型比例（频道页常在 1% 以下）。
     // 只看“正文长度”不够——这类页面能抽出几千字导航文本，全是噪声，正文并不短。
     const thinPayload = response.bytes > 200_000
@@ -550,7 +568,10 @@ async function fetchPageInternal(rawUrl: string, options: FetchOptions = {}): Pr
       // 图表题的图往往只在这份 HTML 里能定位到
       if (rescued !== null) return withPageAssets(rescued, extracted.images, extracted.dataLinks);
       return {
-        ...emptyOutcome(url, "正文过短，可能是 JS 渲染页或反爬拦截页"),
+        ...emptyOutcome(url, indexLike
+          // 索引页失败和正文页失败不是一回事：这不是“被拦了”，多半是抓到了搜索框本身
+          ? "这是检索/索引页，但没有解析出任何条目（多半是纯表单页或 JS 渲染的搜索框）——这不是站点拒绝，而是缺查询参数。给它带上关键词/日期/页码参数，或改成该站的公告列表、栏目页地址再抓；也可以回到检索结果里直接挑详情页。"
+          : "正文过短，可能是 JS 渲染页或反爬拦截页"),
         status: response.status,
         finalUrl: response.finalUrl,
         images: extracted.images,
@@ -571,6 +592,7 @@ async function fetchPageInternal(rawUrl: string, options: FetchOptions = {}): Pr
       htmlBytes: response.bytes,
       via: "direct",
       structure: extracted.structure,
+      indexPage: indexLike,
       facts: extracted.facts,
       images: extracted.images,
       dataLinks: extracted.dataLinks,
@@ -1646,7 +1668,39 @@ function rankSections(sections: readonly ListItem[]): ListItem[] {
   return [...content, ...rest].slice(0, 20);
 }
 
-export function renderStructure(structure: PageStructure): string {
+/**
+ * 按“条目标题与你给的关键词有多少交集”排序条目，组内保持页面原顺序。
+ *
+ * 起因：长索引页（一年几十上百条公告）固定露前 20 条时，题面要的那一条经常排在第 40 条之后，
+ * 模型只能顺着分页一页页翻。关键词是模型自己从题面抽的（走 focus 参数），
+ * 这里只做交集计数，不认站点、不认题目类型。
+ */
+function rankListItems(items: readonly ListItem[], focus: string): readonly ListItem[] {
+  const tokens = focus
+    .split(/\s+/)
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 2);
+  if (tokens.length === 0) return items;
+  const scored = items.map((item, index) => {
+    let score = 0;
+    for (const token of tokens) {
+      if (!item.title.includes(token)) continue;
+      score += token.length >= 4 ? 2 : 1;
+    }
+    return { item, index, score };
+  });
+  const hits = scored.filter((entry) => entry.score > 0);
+  // 一条都没命中时保持页面原顺序：说明这页跟题面确实无关，排序没有意义
+  if (hits.length === 0) return items;
+  return [...hits.sort((left, right) => right.score - left.score || left.index - right.index),
+    ...scored.filter((entry) => entry.score === 0)]
+    .map((entry) => entry.item);
+}
+
+export function renderStructure(
+  structure: PageStructure,
+  options: { readonly focus?: string; readonly indexPage?: boolean } = {},
+): string {
   const lines: string[] = [];
 
   const knownTitle = structure.citationTitle !== null && structure.citationTitle.length > 0;
@@ -1657,15 +1711,20 @@ export function renderStructure(structure: PageStructure): string {
     lines.push(`文献元数据: ${parts.join("｜")}`);
   }
 
-  if (structure.items.length >= 5) {
+  // 索引页的正文本来就只有条目，门槛放到 1 条；普通文章页仍要 5 条以上才算“列表”
+  const minItems = options.indexPage === true ? 1 : 5;
+  if (structure.items.length >= minItems) {
+    const ranked = rankListItems(structure.items, options.focus ?? "");
+    const byFocus = ranked !== structure.items && options.focus !== undefined && options.focus.length > 0;
     const withDate = structure.items.filter((item) => item.date !== null).length;
     const range = dateRange(structure.items);
     lines.push(
       `列表结构: 本页 ${structure.items.length} 条带标题的链接，其中 ${withDate} 条带日期`
       + (range.length > 0 ? `（本页日期范围 ${range}）` : "")
-      + (structure.nextPage !== null ? "；页面里有“下一页”" : ""),
+      + (structure.nextPage !== null ? "；页面里有“下一页”" : "")
+      + (byFocus ? "；条目已按与你给的关键词的相关度排序" : ""),
     );
-    for (const item of structure.items.slice(0, 20)) {
+    for (const item of ranked.slice(0, 20)) {
       lines.push(`· ${item.date ?? "无日期"} | ${item.title.slice(0, 50)} | ${item.url.slice(0, 110)}`);
     }
   }
@@ -1851,7 +1910,7 @@ function imageLabel(image: PageImage, pageTitle: string): string {
 
 export const webFetchTool: ToolDefinition = {
   name: "web_fetch",
-  description: "抓取指定网页、PDF 或学术接口 JSON 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、发布时间、活动/报告时间、字段线索（日期/作者/来源/编号/播放量等精确值就近摘出）、正文片段；如果页面是栏目列表页，还会整理出「日期 | 标题 | 链接」列表、分页线索，以及页面自报的「共 N 条 / 共 M 页」；如果是论文/文献页，会额外给出题名与作者。统计条数、按时间段清点通知、查论文作者时都应打开列表页或论文页，不要只看检索摘要。查论文/作者/期刊/DOI 时可以直接传 Crossref（https://api.crossref.org/works?query.bibliographic=关键词&rows=5）或 OpenAlex（https://api.openalex.org/works?search=关键词）的接口地址，会整理成按署名顺序的作者列表。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。如果页面里有图表/截图/动图/视频，结果会单独列出“页面图片/媒体直链”及其文件地址（正文里嵌的标为“正文配图”，文件型媒体标为“动图/视频”）；题目要的是图片、动图、gif 或视频本身（“图链接/直链/原图/mp4”）时，答案就写这些文件地址，不要用网页地址顶替。题目问“图中哪几个点/曲线谁更高”“榜单/名单里第几名是谁”这类内容通常只存在于图片里，正文抽取不到，请用 read_chart 读取这些图片。页面里若链接了 .ipynb/.csv 等原始数据文件，也会列在“原始数据链接”里。正文里的侧栏、关注推荐、页脚导航会被自动剔除（剔除行数会说明），那些区块里的人名不是正文内容，不能当答案。",
+  description: "抓取指定网页、PDF 或学术接口 JSON 并提取正文（自动去导航广告、兼容 GBK 编码、跟随重定向、支持年报/公告 PDF 文本抽取），返回标题、发布时间、活动/报告时间、字段线索（日期/作者/来源/编号/播放量等精确值就近摘出）、正文片段；如果页面是栏目列表页，还会整理出「日期 | 标题 | 链接」列表、分页线索，以及页面自报的「共 N 条 / 共 M 页」；站内搜索页/检索结果页会标成「索引/检索结果页」并给出候选详情页条目（本页只是入口，不是正文）。如果是论文/文献页，会额外给出题名与作者。统计条数、按时间段清点通知、查论文作者时都应打开列表页或论文页，不要只看检索摘要。查论文/作者/期刊/DOI 时可以直接传 Crossref（https://api.crossref.org/works?query.bibliographic=关键词&rows=5）或 OpenAlex（https://api.openalex.org/works?search=关键词）的接口地址，会整理成按署名顺序的作者列表。财报、年报、招股书、交易所公告通常是 PDF，直接把 PDF 链接传进来即可。优先传搜索结果里的真实站点链接；360 的 so.com/link?m= 加密跳转无法解析，不要传。如果页面里有图表/截图/动图/视频，结果会单独列出“页面图片/媒体直链”及其文件地址（正文里嵌的标为“正文配图”，文件型媒体标为“动图/视频”）；题目要的是图片、动图、gif 或视频本身（“图链接/直链/原图/mp4”）时，答案就写这些文件地址，不要用网页地址顶替。题目问“图中哪几个点/曲线谁更高”“榜单/名单里第几名是谁”这类内容通常只存在于图片里，正文抽取不到，请用 read_chart 读取这些图片。页面里若链接了 .ipynb/.csv 等原始数据文件，也会列在“原始数据链接”里。正文里的侧栏、关注推荐、页脚导航会被自动剔除（剔除行数会说明），那些区块里的人名不是正文内容，不能当答案。",
   parameters: {
     type: "object",
     properties: {
@@ -1911,11 +1970,32 @@ export const webFetchTool: ToolDefinition = {
     // 不擅自判失败（正常短链也会换地址），只把“落到了别的页面”讲清楚。
     const redirectText = jumpNote(url, page.finalUrl) ?? "";
 
-    const structureText = page.structure === undefined ? "" : renderStructure(page.structure);
+    const structureText = page.structure === undefined
+      ? ""
+      : renderStructure(page.structure, { focus, indexPage: page.indexPage === true });
     const itemCount = page.structure?.items.length ?? 0;
+    /**
+     * 索引页说明：告诉模型这一层的性质与用法。
+     *
+     * 少了这段，模型有两种错法：把栏目说明当成“正文里没有披露”，或者拿条目里的
+     * 残缺标题当答案。这段只说“这一层是入口、答案在条目后面一层、怎么挑条目”，
+     * 不涉及任何站点与题目。
+     */
+    const indexText = page.indexPage === true
+      ? (itemCount > 0
+        ? [
+          "页面类型: 索引/检索结果页（本页不是正文页，栏目说明不能当答案出处）",
+          `本页确实是要找的那一层入口：下面 ${itemCount} 条是候选详情页。挑法——按题面要的对象/年份/关键词，从条目里选标题对得上的那条，再用 web_fetch 打开它读正文；`,
+          "条目上的日期/标题只能用来缩小范围（对不上年份、月份的整批跳过），答案仍要落到详情页正文里核对。",
+        ].join("\n")
+        : [
+          "页面类型: 索引/检索结果页，但一条条目都没抽出来（多半是纯表单/空搜索页）",
+          "这不是被拦截，是缺查询参数：给它带上关键词、日期区间或页码再抓，或换成该站的公告列表/栏目页地址；也可以回到检索结果里直接挑详情页。",
+        ].join("\n"))
+      : "";
     // 空壳页：正文只有一两百字、也没有列表条目。它既不是正文页也不是列表页，
     // 模型以前会顺着这种壳页的 list2/list3 一路翻下去，翻十页还是同一套壳。
-    const shellText = page.chars < 400 && itemCount < 5
+    const shellText = page.chars < 400 && itemCount < 5 && page.indexPage !== true
       ? `空壳页提示: 本页正文只有 ${page.chars} 字、没抽出任何列表条目——多半是 JS 渲染壳、登录墙或栏目说明页。`
         + "这不是能当证据的正文页：不要顺着它的 list2/list3/?page= 分页继续翻（同一套壳，换编号也一样），"
         + "改抓检索结果里路径带年月日目录或文章编号的详情页。"
@@ -1975,7 +2055,7 @@ export const webFetchTool: ToolDefinition = {
         ? focusExcerpt(focus, page.text, bodyLimit)
         : `${page.text.slice(0, bodyLimit)}\n…（正文已截断，共 ${page.chars} 字）`)
       : page.text;
-    const text = [header, redirectText, shellText, strippedText, structureText, factsText, fieldsText, imagesText, dataText, `正文:\n${body}`]
+    const text = [header, redirectText, indexText, shellText, strippedText, structureText, factsText, fieldsText, imagesText, dataText, `正文:\n${body}`]
       .filter((block) => block.length > 0)
       .join("\n\n");
 
@@ -1997,6 +2077,8 @@ export const webFetchTool: ToolDefinition = {
         via: page.via,
         redirected: page.finalUrl !== url,
         items: itemCount,
+        // 索引页：Agent 侧据此知道“这页是入口不是正文”
+        indexOnly: page.indexPage === true,
         // 栏目标签数：Agent 据此判断“这是站点导航页，该走栏目而不是翻分页”
         sections: page.structure?.sections.length ?? 0,
         nextPage: page.structure?.nextPage ?? null,
