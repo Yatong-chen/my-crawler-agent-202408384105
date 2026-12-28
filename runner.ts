@@ -217,7 +217,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  const config = resolveLlmConfig({ baseUrl: args.baseUrl, apiKey: args.apiKey, model: args.model });
+  const config = resolveLlmConfig({
+    baseUrl: args.baseUrl,
+    apiKey: args.apiKey,
+    model: args.model,
+    timeoutMs: Number(process.env.AGENT_LLM_TIMEOUT_MS ?? 60_000),
+  });
   diagnostics.model = config.model;
   diagnostics.budgetMs = agentBudgetMs;
   log(`[runner] model=${config.model} budget=${agentBudgetMs}ms（平台预算 ${budgetMs}ms，预留 ${platformMarginMs}ms 收尾）`);
@@ -228,6 +233,40 @@ async function main(): Promise<void> {
   }
 
   const llm = new LlmClient(config);
+
+  /**
+   * 应急单发模式（AGENT_MINIMAL=1）：整题只发一次模型调用，不存在第二个请求。
+   *
+   * 起因：平台上这道题连续被判「Token 用量异常或尚未结算」，而每次失败的答题过程里
+   * 都至少有一个请求是被我们自己掐断的（超时/截止）。被掐断的请求平台结算不掉，
+   * 整题的账就一直是“未结算”。这个模式用最少的请求把这一题重新落账：
+   * 答案可能不准，但至少能计入，不至于整轮卡在第一题。
+   */
+  if (process.env.AGENT_MINIMAL === "1") {
+    diagnostics.phase = "minimal";
+    diagnostics.elapsedMs = Date.now() - startAt;
+    try {
+      const reply = await llm.chat(
+        [
+          {
+            role: "system",
+            content: "你是检索问答助手。只输出答案本身，不解释、不寒暄；不确定也要给出最可能的答案，越短越好。",
+          },
+          { role: "user", content: args.prompt },
+        ],
+        { timeoutMs: Math.max(30_000, agentBudgetMs - 10_000) },
+      );
+      const text = reply.content.trim();
+      diagnostics.notes.push(`单发模式：答案 ${text.length} 字`);
+      finalize(text.length > 0 ? text : "无法确认");
+    } catch (error) {
+      const message = redact(error instanceof Error ? error.message : String(error));
+      diagnostics.notes.push(`单发模式失败：${message}`);
+      finalize("无法确认");
+    }
+    return;
+  }
+
   agent = new MinimalAgent(llm, trace);
   for (const tool of createTools(llm)) agent.registerTool(tool);
 

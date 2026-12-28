@@ -39,6 +39,17 @@ import { accept, columnGaps, coverageHint, dropUngroundedSegments, sufficiency }
 import { EvidenceLedger } from "./ledger.ts";
 import { capabilitiesFor, phaseAt, planFor, type Phase } from "./plan.ts";
 
+/**
+ * 单次模型调用的超时上限。
+ *
+ * 判题平台的网关比直连慢一个量级：直连 DeepSeek 一次 2~5s，平台上实测普通调用 20~40s、
+ * 慢的时候 50s 以上。而这里原本的上限是 20s/25s/15s/18s，等于每一次都被自己掐断——
+ * 被掐断的请求在平台那边结算不掉，交卷时按「Token 用量异常或尚未结算」整题拒收
+ * （final2024 实测连续 5 次）。所以统一放宽，并留 AGENT_CALL_CEILING_MS 可覆盖。
+ */
+const CALL_CEILING_MS = Math.max(5_000, Number(process.env.AGENT_CALL_CEILING_MS ?? 55_000));
+
+
 /** 题型判定的唯一入口在 core/contract.ts；这里只做兼容导出，别再往这个文件里加题型分支。 */
 export { expectsLongAnswer } from "./contract.ts";
 
@@ -769,7 +780,7 @@ export class MinimalAgent {
           {
             tools: this.specs(),
             toolChoice: choice,
-            timeoutMs: Math.min(remaining - finalReserve, 30_000),
+            timeoutMs: Math.min(remaining - finalReserve, CALL_CEILING_MS),
           },
           deadline - finalReserve,
           notes,
@@ -1153,7 +1164,7 @@ export class MinimalAgent {
           {
             tools: this.specs(),
             toolChoice: "required",
-            timeoutMs: Math.min(deadline - Date.now() - finalReserve, 25_000),
+            timeoutMs: Math.min(deadline - Date.now() - finalReserve, CALL_CEILING_MS),
           },
           deadline - finalReserve,
           notes,
@@ -1438,7 +1449,7 @@ export class MinimalAgent {
       try {
         const reply = await this.boundedChat(
           [...input.conversation, { role: "user", content: [(this.longAnswer ? LONG_FINALIZE_INSTRUCTION : FINALIZE_INSTRUCTION), ...hints].join("\n") }],
-          { timeoutMs: Math.max(1_500, Math.min(remaining - 800, this.longAnswer ? 55_000 : 20_000)) },
+          { timeoutMs: Math.max(1_500, Math.min(remaining - 800, this.longAnswer ? CALL_CEILING_MS + 15_000 : CALL_CEILING_MS)) },
           deadline - 800,
           notes,
           "收口调用",
@@ -1458,7 +1469,7 @@ export class MinimalAgent {
           if (deadline - Date.now() > 8_000) {
             const rescue = await this.boundedChat(
               [...input.conversation, { role: "user", content: CANDIDATE_INSTRUCTION }],
-              { timeoutMs: Math.max(1_500, Math.min(deadline - Date.now() - 800, 15_000)) },
+              { timeoutMs: Math.max(1_500, Math.min(deadline - Date.now() - 800, CALL_CEILING_MS)) },
               deadline - 800,
               notes,
               "候选值补救",
@@ -1579,7 +1590,7 @@ export class MinimalAgent {
             content: `题目：${question}\n\n材料：\n${excerpt}\n\n现在只输出答案本身。`,
           },
         ],
-        { timeoutMs: Math.max(1_500, Math.min(remaining - 800, 18_000)) },
+        { timeoutMs: Math.max(1_500, Math.min(remaining - 800, CALL_CEILING_MS)) },
         deadline - 800,
         notes,
         "只读材料重答",
@@ -2525,22 +2536,28 @@ export class MinimalAgent {
       notes.push(`${label}：剩余 ${budget}ms 不够一次模型调用，未发起请求`);
       return null;
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const guard = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), budget);
-    });
+    /**
+     * 到点必须收手，但不能把请求丢在半空中。
+     *
+     * 过去用 Promise.race 抢跑：到点就 resolve(null) 走人，HTTP 请求还在飞。
+     * 判题平台上这种「客户端走了、对端还在算」的请求结算不了，整题会被判
+     * 「Token 用量异常或尚未结算」直接拒收（final2024 实测首题连拒 7 次）。
+     * 改成显式 abort 并把 abort 之后的失败等回来：连接关干净了再往下走。
+     */
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1_000, budget - 300));
     try {
-      const reply = await Promise.race([
-        this.llm.chat(conversation, { ...options, timeoutMs: Math.min(options.timeoutMs ?? budget, budget) }),
-        guard,
-      ]);
-      if (reply === null) {
-        notes.push(`${label}：模型调用超时（>${budget}ms），已放弃这一轮`);
-        return null;
-      }
-      return reply;
+      return await this.llm.chat(conversation, {
+        ...options,
+        timeoutMs: Math.min(options.timeoutMs ?? budget, budget),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notes.push(`${label}：模型调用未完成（${message.slice(0, 60)}），已放弃这一轮`);
+      return null;
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(timer);
     }
   }
 
