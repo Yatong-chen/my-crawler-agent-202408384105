@@ -360,7 +360,7 @@ export interface FetchOptions {
  * 全折在这上面，账本上一条正文都没落下。判据只看“路径像跳转 + 带目标参数”，
  * 不认具体站点，换一家引擎照样成立。
  */
-function isEngineRedirectLink(url: string): boolean {
+export function isEngineRedirectLink(url: string): boolean {
   let parsed: URL;
   try {
     parsed = new URL(url);

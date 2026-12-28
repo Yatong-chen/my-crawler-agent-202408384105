@@ -17,6 +17,7 @@ import { dim, log, logTool, yellow } from "./log.ts";
 import { buildUserContent, stripImageMarkup } from "./attachment.ts";
 import { MAX_ANSWER_CHARS, isNonAnswer, isPlaceholderAnswer, isPlanSentence, normalizeGroupedAnswer, toTerseAnswer } from "./answer.ts";
 import { FINAL_ONLY_PROMPT, focusExcerpt, keywordsOf } from "./excerpt.ts";
+import { isEngineRedirectLink } from "../tools/web-fetch.ts";
 import { planSubjects, searchSubjectGap } from "./subjects.ts";
 import { chineseNameHints, gapHints, orgNamesFromQuestion } from "./gap.ts";
 import { rankSnippetFacts, renderSnippetFacts, snippetDateAnswer, snippetFactsOf } from "./snippet.ts";
@@ -2597,8 +2598,19 @@ export class MinimalAgent {
     // 已判定为反爬/登录墙的域名：先给一次“换通道”的机会，救不回来才跳过
     // （读正文与读结构共用同一个抓取层，所以两条路共用同一份拉黑结论）
     if (tool.name === "web_fetch" || tool.name === "read_page") {
-      const host = hostOfUrl(String(args.url ?? ""));
-      const dead = this.deadHosts.get(host);
+      const rawUrl = String(args.url ?? "");
+      const host = hostOfUrl(rawUrl);
+      /**
+       * 跳转链接不是内容页：百度 /link?url=、Google /url?q= 这类地址的宿主是搜索引擎，
+       * 拉黑搜索引擎是对的，但它指向的真实站点并没有被封。以前按宿主一并跳过，
+       * 等于把已经搜到的结果白丢——实测 bing 结果里两条百度跳转链接被“反爬域名 baidu.com”挡掉，
+       * 一条正文都没落下。跳转链接放行给抓取层，由它先解出真实地址再抓。
+       */
+      const viaEngine = isEngineRedirectLink(rawUrl);
+      const dead = viaEngine ? undefined : this.deadHosts.get(host);
+      if (viaEngine && this.deadHosts.has(host)) {
+        notes.push(`跳转链接放行：先解真实地址，不按 ${host} 的反爬结论跳过`);
+      }
       if (dead !== undefined) {
         const remaining = deadline - Date.now();
         /**
