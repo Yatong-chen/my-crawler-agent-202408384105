@@ -26,6 +26,7 @@ import {
 } from "./http.ts";
 import { extractPdfText } from "./pdf.ts";
 import { firecrawlMode, firecrawlScrape, hasFirecrawl, markdownToText } from "./firecrawl.ts";
+import { fetchPlatformApi, platformApiFor } from "./platform-api.ts";
 import { rankImagesByRelevance } from "./vision.ts";
 import {
   type ChannelVerdict,
@@ -1983,6 +1984,24 @@ export const webFetchTool: ToolDefinition = {
     const focus = typeof args.focus === "string" ? args.focus.trim().slice(0, 200) : "";
 
     const timeoutMs = Math.max(3_000, Math.min(DEFAULT_TIMEOUT_MS, ctx.deadline - Date.now() - 500));
+    /**
+     * 平台页先换同域接口。
+     *
+     * 微博/抖音的个人主页、帖子页是前端渲染的 SPA：直连永远只回 7KB 左右的 JS 壳
+     * （标题就叫“微博”），正文一个字都抽不到，最后还被判成“反爬域名”整片跳过。
+     * 数据本身是公开的，同域下的 JSON 接口就能拿到；接口读不到（没开放/被限流）再走原来的抓取。
+     */
+    const platformHit = platformApiFor(url);
+    if (platformHit !== null) {
+      const api = await fetchPlatformApi(platformHit, timeoutMs, ctx.signal, focus);
+      if (api !== null) {
+        return {
+          text: `${api.text}\n\n来源：${platformHit.pageUrl}（经同域公开接口读取，不是页面壳）`,
+          citations: [{ title: api.title, url: platformHit.pageUrl, siteName: null, snippet: null, publishedAt: null }],
+          meta: { ok: true, status: 200, via: "platform-api" },
+        };
+      }
+    }
     const page = await fetchPage(url, { timeoutMs, maxChars, signal: ctx.signal, focus });
 
     if (!page.ok) {

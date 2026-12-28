@@ -118,6 +118,38 @@ interface RawChoice {
   readonly finish_reason?: string | null;
 }
 
+/**
+ * 请求体发出前做一次“代理字符清洗”。
+ *
+ * 起因（实测）：微博时间线索引里有 emoji，渲染时按 60 字截断，正好切开一对 UTF-16
+ * 代理码元，剩下半个 emoji。JSON.stringify 会把它写成孤立的 \ud83d 转义，网关的 JSON
+ * 解析器直接返回 400 “unexpected end of hex escape at line 1 column 36883”，而且我们
+ * 还会把同一段上下文重发 4 次——一次坏字符就把整题最后几轮全废掉，答案变成“无法确认”。
+ *
+ * 网页/接口/模型回包都可能带这种半截字符，所以清洗放在唯一出口（once 的请求体），
+ * 不依赖上游每处截断都记得按码位切。判据只跟字符本身有关，与站点、题目无关。
+ */
+function sanitizeDeep(value: unknown): unknown {
+  if (typeof value === "string") return stripLoneSurrogates(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeDeep(item));
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) out[key] = sanitizeDeep(item);
+    return out;
+  }
+  return value;
+}
+
+function stripLoneSurrogates(text: string): string {
+  if (!/[\uD800-\uDFFF]/.test(text)) return text;
+  return text
+    // 半个高位代理（后面不是低位代理）、半个低位代理（前面不是高位代理）一律丢掉
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, "")
+    .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "")
+    // 控制字符在 JSON 里合法但会把网关的解析/日志弄坏，只留换行与制表
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+}
+
 export class LlmClient {
   readonly config: LlmConfig;
   /** 网关实际接受的模型名，第一次成功调用后记住。 */
@@ -256,6 +288,7 @@ export class LlmClient {
     return [...new Set(list.filter((item): item is string => typeof item === "string" && item.length > 0))];
   }
 
+
   private async once(body: Record<string, unknown>, timeoutMs: number, external?: AbortSignal): Promise<LlmReply> {
     const controller = new AbortController();
     const abort = (): void => controller.abort();
@@ -270,7 +303,7 @@ export class LlmClient {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${this.config.apiKey}`,
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify(sanitizeDeep(body)),
         signal: controller.signal,
       };
 
