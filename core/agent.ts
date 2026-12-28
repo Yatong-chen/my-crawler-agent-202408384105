@@ -108,6 +108,15 @@ const MAX_DSML_ROUNDS = 2;
  * 实测模型被拦之后会不停换措辞重试，一次 2~6s，白白烧掉三十秒还什么都没读到。
  */
 const GATE_STREAK_LIMIT = 3;
+/**
+ * 连续被拦几次之后要不要关检索，还得看时间够不够。
+ *
+ * 关门是为了止住“换措辞重试”的时间黑洞，可这条规矩在时间充裕时是纯亏：
+ * 实测“喝大水 练薄肌 睡大觉 最早提出者”那次，3 次检索里全被去重/反向检索门拦下，
+ * 门禁直接把检索关了，剩下的 114s 一分钟检索都没再发出去，最后交“无法确认”。
+ * 现在只有剩余时间确实不多了（写答案都紧张）才关门，时间够就继续给换角度的机会。
+ */
+const GATE_CLOSE_REMAIN_MS = 45_000;
 /** 检索尝试总上限（含被拦截的），防止“拦了还搜”把预算拖干。 */
 const MAX_SEARCH_ATTEMPTS = 12;
 /** 同一站点路径连续失败几次就熔断：换 ID、换 ?page=2、换 ?hl= 这类重试一律无效。 */
@@ -366,6 +375,15 @@ function tallyProfile(profile: EvidenceProfile, execution: ToolExecution): void 
   if (chars < 600 && items < 5) return;
   profile.fetches += 1;
   if (items >= 5) profile.listPages += 1;
+}
+
+/**
+ * 连续被门禁拦下之后，检索该不该关。
+ *
+ * 抽成纯函数是为了能被探针直接验：门禁是时间黑洞的止血带，不该在时间充裕时误伤。
+ */
+export function searchClosesAt(streak: number, remainingMs: number): boolean {
+  return streak >= GATE_STREAK_LIMIT && remainingMs < GATE_CLOSE_REMAIN_MS;
 }
 
 export class MinimalAgent {
@@ -1982,12 +2000,14 @@ export class MinimalAgent {
       const gate = (text: string, note: string) => {
         this.gateStreak += 1;
         notes.push(note);
-        const closed = this.gateStreak >= GATE_STREAK_LIMIT;
+        const closed = searchClosesAt(this.gateStreak, deadline - Date.now());
         // 只停检索，不停抓取：答案在正文里，关掉 web_fetch 等于逼模型拿摘要瞎猜
         if (closed) this.searchDisabled = true;
         const body = closed
           ? `${text}\n\n检索通道已关闭：连续被拦下 ${this.gateStreak} 次，再换检索词也换不来新页面了。但抓取仍然可用——请用 web_fetch 打开上文列出的候选链接（优先公告、财报、正文页），从正文里找答案；候选里确实都没有，就写“无法确认”，不要编一个数字凑数。`
-          : text;
+          : this.gateStreak >= GATE_STREAK_LIMIT
+            ? `${text}\n\n（提醒：这条又被拦了，但时间还够——要接着查就换一个真正不同的角度：换主体写法、换语言、换来源站点（site:），别把上一句改同义词再来一次。）`
+            : text;
         this.trace?.tool(call.name, args, body);
         return { id: call.id, name: call.name, text: body, citations: [] };
       };
