@@ -1197,6 +1197,11 @@ export class MinimalAgent {
     notes.push(
       `取证画像：检索 ${this.searchCount} 次 / 抓正文 ${this.fetchAttempts} 次 / 上下文压缩 ${this.compactedAt} 次 / 工具 ${this.toolCount} 次`,
     );
+    // 一次正文都没拿到时把话说清楚：这时的弃权是“通道全灭”，不是“材料里没有”，
+    // 归因要落在这里，否则看起来像模型不会答（实测抓取全 429 时就是这样）。
+    if (this.ledger.pageCount === 0) {
+      notes.push("本轮没有拿到任何正文（抓取层全部失败），答案的出处无从核对");
+    }
     // 收口之前先过一遍段落出处：末轮“只读材料重答”写出来的补注（学名、原文）同样要核，
     // 否则它会绕过验收直接进 finalize——那一轮只看形状，不看这些字在材料里有没有。
     answer = this.groundAnswer(answer, notes);
@@ -2171,7 +2176,12 @@ export class MinimalAgent {
       url: citation?.url ?? String(args.url ?? ""),
       title: citation?.title ?? "",
       text: outcome.text,
-      kind: call.name === "web_search" ? "search" : meta.kind === "table" || meta.kind === "list" ? "table" : "page",
+      kind: call.name === "web_search"
+        ? "search"
+        : meta.kind === "table" || meta.kind === "list"
+          ? "table"
+          // 抓取失败/被拦的提示语不是证据：它只说“没拿到”，不说“页面上有什么”
+          : meta.ok === false ? "notice" : "page",
     });
     // 材料自报的行数：read_page 会把“这个表/清单一共多少行”带回来，
     // 记下最大值，落笔时用它判断“已经抓到的行有没有全写进去”。

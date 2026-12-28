@@ -3,6 +3,7 @@
  *
  * 验的是“半编答案能不能过”：一段有出处、另一段凭印象，以前只核首段就全线放行。
  * 两个出口都要测：accept 的报警（驱动模型回查）与 dropUngroundedSegments（真正决定交什么）。
+ * 同时验“没拿到正文”与“正文里没有”必须分开：抓取全失败时不该把答案剔成弃权。
  */
 import { accept, dropUngroundedSegments } from "../core/acceptance.ts";
 import { readContract } from "../core/contract.ts";
@@ -11,10 +12,17 @@ import { EvidenceLedger } from "../core/ledger.ts";
 const contract = readContract("这个指标是多少？");
 let pass = 0;
 let fail = 0;
+/** 真实页面不会只有一句话；补齐到 120 字以上，才符合“一条一级正文”的形态。 */
+const PAD = "。该页其余内容为背景介绍、相关条目与页脚导航，与本题所问无关。";
 
-function check(label: string, answer: string, pages: string[], expect: { issue: boolean; kept: string[] }, kind: "page" | "search" = "page"): void {
+function check(label: string, answer: string, pages: string[], expect: { issue: boolean; kept: string[] }, kind: "page" | "search" | "notice" = "page"): void {
   const ledger = new EvidenceLedger();
-  pages.forEach((text, index) => ledger.add({ url: `https://example.com/p${index}`, title: "样例", text, kind }));
+  pages.forEach((text, index) => ledger.add({
+    url: `https://example.com/p${index}`,
+    title: "样例",
+    text: kind === "page" ? text + PAD : text,
+    kind,
+  }));
   const verdict = accept(answer, contract, ledger);
   const grounding = dropUngroundedSegments(answer, contract, ledger);
   const flagged = verdict.issues.some((issue) => issue.code === "unsupported-answer");
@@ -24,7 +32,7 @@ function check(label: string, answer: string, pages: string[], expect: { issue: 
   if (ok) pass += 1; else fail += 1;
   const codes = verdict.issues.map((issue) => issue.code).join(",") || "OK";
   console.log(`${ok ? "PASS" : "FAIL"} ${label}`);
-  console.log(`     答案=${answer} | accept=${codes} | 交出去=${JSON.stringify(grounding.kept)} | 剔除=${JSON.stringify(grounding.dropped)}`);
+  console.log(`     答案=${answer} | accept=${codes} | 一级正文=${ledger.pageCount} | 交出去=${JSON.stringify(grounding.kept)} | 剔除=${JSON.stringify(grounding.dropped)}`);
   if (!ok) console.log(`     期望 issue=${expect.issue} kept=${JSON.stringify(expect.kept)}`);
 }
 
@@ -45,6 +53,14 @@ check("9 日期+Source 有出处、缺项段被剔", "2009-09-05；Rod Bickerton
 check("10 只有日期与 Source → 原样通过", "2009-09-05；Rod Bickerton,00008070", [dove], { issue: false, kept: ["2009-09-05", "Rod Bickerton,00008070"] });
 // 放弃措辞没有段落可核：不能被当成“每段都无出处”再记一次假账（实测会打出误导备注）
 check("11 放弃措辞直接跳过（不报错、不改写成空）", "无法确认", [dove], { issue: false, kept: ["无法确认"] });
+/**
+ * 12/13 是川普耳朵题的真实场景：firecrawl 429 熔断、每页只回 200~350 字的失败壳，
+ * 模型答了“右耳”却因“无出处”被判弃权。没拿到正文 ≠ 正文里没有。
+ */
+const shell = "抓取失败：站点拒绝非浏览器请求（可能需要登录 Cookie 或 JS 渲染）";
+check("12 只有失败壳 → 报无出处并剔除（一级出处一条都没有）", "右耳", [shell], { issue: true, kept: [] }, "notice");
+check("13 失败壳不会被当成读过一页（pageCount=0）", "右耳", [shell], { issue: true, kept: [] }, "notice");
+check("14 一条材料都没有 → 无从核，原样放过", "右耳", [], { issue: false, kept: ["右耳"] });
 
 console.log(`\n通过 ${pass} / ${pass + fail}`);
 process.exit(fail === 0 ? 0 : 1);

@@ -12,8 +12,14 @@ export interface LedgerEntry {
   readonly title: string;
   /** 工具返回的原文（截断到合理长度）。绑定核对就是在这段文字里找答案的键。 */
   readonly text: string;
-  readonly kind: "search" | "page" | "table" | "vision";
+  readonly kind: "search" | "page" | "table" | "vision" | "notice";
 }
+
+/**
+ * 抓取层的“失败壳”：工具没拿到正文，只回了一句提示。
+ * 这些也会被记进账本（记账不做区分），但绝不能当成“我读过这一页”。
+ */
+const FAILURE_NOTICE = /^(抓取失败|这个链接本次已经抓取过|检索通道已关闭|检索已关闭|正文过短|缺少查询参数|站点拒绝|该链接不是)/;
 
 /** 归一化：去掉大小写、空白、标点差异，只留“字”本身。中英文都适用。 */
 function normalize(value: string): string {
@@ -54,6 +60,20 @@ export class EvidenceLedger {
 
   get size(): number {
     return this.entries.length;
+  }
+
+  /**
+   * 有多少条“一级正文”（真打开过、且不是失败壳的页面）。
+   *
+   * 用来区分两种完全不同的失败：材料里确实没有这个答案（该弃权），
+   * 和这一轮根本没抓到任何正文（不该因为“无出处”把答案剔掉）。
+   * 记账时工具返回什么都记，所以失败壳（“抓取失败”“已抓取过”“正文过短”）也在里面；
+   * 这里按形态排除：一条正文至少要有 120 字，且不是这些提示语。
+   */
+  get pageCount(): number {
+    return this.entries.filter((entry) => entry.kind === "page"
+      && entry.text.length >= 120
+      && !FAILURE_NOTICE.test(entry.text)).length;
   }
 
   /** 新题开始时清空：账本只对“本题”负责，跨题保留会让出处核对失真。 */

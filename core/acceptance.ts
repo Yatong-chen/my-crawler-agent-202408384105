@@ -170,7 +170,8 @@ export interface SegmentGrounding {
  */
 export function dropUngroundedSegments(answer: string, contract: TaskContract, ledger: EvidenceLedger): SegmentGrounding {
   const segments = answerSegments(answer);
-  // 清单题的每一行另有行级核验；“无法确认”这类放弃措辞没有段落可核
+  // 只有“一条材料都没抓到”才跳过：那种情况无从核，剔了等于凭空删答案。
+  // 抓到摘要但没抓到正文时照剔——摘要不算出处是既定口径，删掉的是一段没有一级出处的字。
   if (contract.shape === "list" || ledger.size === 0 || segments.length === 0 || isGiveUp(answer)) {
     return { kept: segments, dropped: [] };
   }
@@ -213,6 +214,9 @@ export function accept(answer: string, contract: TaskContract, ledger: EvidenceL
    * 也不能只核第一段：多小问的答案常常第一段有出处、后面那几段没有——
    * “hedgehog（Erinaceus europaeus）”里俗名在正文、学名是模型自己的知识，只核首段就会放行。
    */
+  // 注意这里判的是 ledger.size 而不是 pageCount：只有摘要、甚至只有失败壳时，
+  // 答案同样“没有一级出处”，该报出来让模型去抓正文——摘要不算出处是既定口径。
+  // 真正区别在出口：一段正文都没有时只报不剔（见 dropUngroundedSegments）。
   if (contract.shape !== "list" && ledger.size > 0 && !isGiveUp(answer)) {
     const ungrounded = answerSegments(answer).filter((segment) => anchoredForm(segment, ledger) === null);
     if (ungrounded.length > 0) {
