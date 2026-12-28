@@ -13,6 +13,10 @@
  *   6. 检索式 URL 只有 2 条 → 仍当索引用（门槛 1 条），不当“正文过短”
  */
 import * as http from "node:http";
+
+// 本地 fixture 不进通道画像：否则 127.0.0.1 的失败会留在 .channel-profile.json 里影响后续用例
+process.env.CHANNEL_PROFILE = "0";
+
 import { webFetchTool } from "../tools/web-fetch.ts";
 
 const items = (rows: readonly { title: string; href: string; date: string }[]): string =>

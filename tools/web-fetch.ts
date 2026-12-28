@@ -273,6 +273,19 @@ export interface FetchOutcome {
    */
   readonly htmlBytes?: number;
   readonly via: "direct" | "firecrawl" | "proxy" | "none";
+  /**
+   * 按题目关键词从**全文**挑出来的展示片段（含“非连续段落”标注）。
+   *
+   * 只在给了 focus、且全文比展示预算长时才存在：`text` 是按前 N 字截断的，
+   * 长文档的关键段落常在截断之外，这里补一份“定位过的”版本给调用方替换展示。
+   */
+  readonly focusText?: string;
+  /**
+   * 字段线索（「字段名：值」），从**全文**抽，不受 `maxChars` 截断影响。
+   *
+   * 以前是工具层拿 `page.text`（已截断）去抽，年报/公告中后段的表格行永远抽不到。
+   */
+  readonly fieldNotes?: string;
   /** 页面结构（列表项/分页/文献元数据），列表页与论文页才有内容。 */
   readonly structure?: PageStructure;
   /**
@@ -290,6 +303,13 @@ export interface FetchOutcome {
   readonly dataLinks?: readonly DataLink[];
   /** 被当成侧栏/推荐区剔除的行数（用于告诉模型“这些不是正文”）。 */
   readonly strippedLines?: number;
+  /**
+   * 这次抓取是被通道画像直接跳过的（根本没发出请求）。
+   *
+   * 这种结果不能再拿去记账：画像的跳过文案里带着上一次的失败原因，
+   * 记一次就会把“原因”套娃再叠一层，几轮之后错误信息膨胀到几百字，还让域名永远跳不过去。
+   */
+  readonly channelSkipped?: boolean;
   readonly error?: string;
 }
 
@@ -326,6 +346,11 @@ export interface FetchOptions {
   readonly timeoutMs?: number;
   readonly maxChars?: number;
   readonly signal?: AbortSignal;
+  /**
+   * 可选的题目关键词。给了就从**全文**里挑相关片段，而不是只截前 N 字——
+   * 长公告/年报的关键表格常常在一两万字之后，按前 4000 字截断必然把它切掉。
+   */
+  readonly focus?: string;
 }
 
 /** 抓取单个页面。失败时返回 ok=false 和可读的原因，不抛异常。 */
@@ -413,8 +438,10 @@ export async function fetchPage(rawUrl: string, options: FetchOptions = {}): Pro
   return outcome;
 }
 
-/** 这次抓取该怎么记账。 */
-function recordChannelOutcome(outcome: FetchOutcome): void {
+/** 这次抓取该怎么记账（导出供探针喂合成结果，不依赖真网络）。 */
+export function recordChannelOutcome(outcome: FetchOutcome): void {
+  // 被画像跳过（压根没发请求）不算一次新结论：记了会把上一次的原因再套一层
+  if (outcome.channelSkipped === true) return;
   const host = hostOfUrl(outcome.finalUrl.length > 0 ? outcome.finalUrl : outcome.url);
   if (host.length === 0) return;
   if (outcome.ok) {
@@ -426,8 +453,10 @@ function recordChannelOutcome(outcome: FetchOutcome): void {
     outcome.status === 429 ? "blocked"
       : outcome.status === 401 || outcome.status === 403 || outcome.status === 412 || outcome.status === 451 ? "login-wall"
         : /超时|timeout/i.test(error) ? "timeout"
-          : /验证码|人机验证|安全验证|访问验证|拦截/.test(error) ? "captcha"
-            : /空壳|JS 渲染壳/.test(error) ? "js-shell"
+          // 只认真正的验证页标记。「拦截」这种泛词不能算——"可能是反爬拦截页"只是个猜测，
+          // 把它升成 captcha（一次就跳的硬判定）会整站拉黑，实测把本地短页判成了验证页。
+          : /验证码|人机验证|安全验证|滑动验证|访问验证|Just a moment|cf-browser-verification|访问过于频繁/i.test(error) ? "captcha"
+            : /正文过短|空壳|JS 渲染壳|JS 渲染页/.test(error) ? "js-shell"
               : "error";
   // "error" 不入画像的可跳过档：404/参数错是单页问题，不代表整个域名不能用
   recordOutcome(host, verdict, error);
@@ -467,11 +496,15 @@ async function fetchPageInternal(rawUrl: string, options: FetchOptions = {}): Pr
     // 站点态度可能已经变了）；但只给 8 秒：这类站点大概率读不到，不能一次吃掉半题预算。
     const rescued = await rescue(url, maxChars, { ...options, timeoutMs: Math.min(timeoutMs, 8_000) });
     if (rescued !== null) return rescued;
-    return emptyOutcome(
-      url,
-      `${describeVerdict(known.verdict)}（本域名最近一次：${known.reason}）。`
-        + "这不是换 id/换路径能解决的：用原标题整串加引号再检索一次去找镜像页，或换同主题的其它来源。",
-    );
+    return {
+      ...emptyOutcome(
+        url,
+        `${describeVerdict(known.verdict)}（本域名最近一次：${known.reason}）。`
+          + "这不是换 id/换路径能解决的：用原标题整串加引号再检索一次去找镜像页，或换同主题的其它来源。",
+      ),
+      // 没发请求就不记账：否则跳过文案会被当成新的失败再记一遍，原因层层套娃
+      channelSkipped: true,
+    };
   }
 
   /**
@@ -578,6 +611,17 @@ async function fetchPageInternal(rawUrl: string, options: FetchOptions = {}): Pr
       };
     }
 
+    // 截断只作用于“给模型看的正文展示”，字段线索与关键词定位一律拿全文算：
+    // 年报、公告、招股书的正文动辄几万字，关键表格常在 4000 字之后，
+    // 先截再抽等于主动把答案切掉（MiniMax 中期业绩那题就是这么丢的）。
+    const fullText = extracted.text;
+    const focus = (options.focus ?? "").trim();
+    // 列表页的正文只是栏目说明，展示预算本来就更小，这里与工具层保持一致
+    const bodyLimit = extracted.structure.items.length >= 8 ? 1_200 : maxChars;
+    const focusText = focus.length > 0 && fullText.length > bodyLimit
+      ? focusExcerpt(focus, fullText, bodyLimit)
+      : undefined;
+
     return {
       ok: true,
       url,
@@ -587,12 +631,14 @@ async function fetchPageInternal(rawUrl: string, options: FetchOptions = {}): Pr
       siteName: hostOf(response.finalUrl),
       publishedAt: extracted.publishedAt,
       eventDate: extracted.eventDate,
-      text: truncate(extracted.text, maxChars),
-      chars: extracted.text.length,
+      text: truncate(fullText, maxChars),
+      chars: fullText.length,
       htmlBytes: response.bytes,
       via: "direct",
       structure: extracted.structure,
       indexPage: indexLike,
+      focusText,
+      fieldNotes: fieldFacts(fullText),
       facts: extracted.facts,
       images: extracted.images,
       dataLinks: extracted.dataLinks,
@@ -1937,7 +1983,7 @@ export const webFetchTool: ToolDefinition = {
     const focus = typeof args.focus === "string" ? args.focus.trim().slice(0, 200) : "";
 
     const timeoutMs = Math.max(3_000, Math.min(DEFAULT_TIMEOUT_MS, ctx.deadline - Date.now() - 500));
-    const page = await fetchPage(url, { timeoutMs, maxChars, signal: ctx.signal });
+    const page = await fetchPage(url, { timeoutMs, maxChars, signal: ctx.signal, focus });
 
     if (!page.ok) {
       return {
@@ -2002,7 +2048,7 @@ export const webFetchTool: ToolDefinition = {
       : "";
     // 字段线索（日期/作者/来源/编号/播放量…）：精确值往往散落在正文和页脚里，
     // 单独抽一段摆在正文前面，模型不用在几千字里翻，也不用拿摘要里的残缺字段硬凑
-    const fieldsText = fieldFacts(page.text);
+    const fieldsText = page.fieldNotes ?? fieldFacts(page.text);
     // 内嵌 JSON 里的字段（动态页的数据在这里）单独一段，别和正文混在一起
     const factsText = page.facts !== undefined && page.facts.length > 0
       ? `页面内嵌数据（ld+json / __NEXT_DATA__，按出现顺序）:\n${page.facts.join("\n")}`
@@ -2050,11 +2096,12 @@ export const webFetchTool: ToolDefinition = {
       : "";
     // 列表页的正文往往只是栏目说明，把结构放前面、正文砍短，省 token
     const bodyLimit = itemCount >= 8 ? 1_200 : maxChars;
-    const body = page.text.length > bodyLimit
-      ? (focus.length > 0
-        ? focusExcerpt(focus, page.text, bodyLimit)
-        : `${page.text.slice(0, bodyLimit)}\n…（正文已截断，共 ${page.chars} 字）`)
-      : page.text;
+    // 长文档：用“从全文里按关键词挑出来的那段”，而不是被 maxChars 切掉尾巴的前 N 字
+    const body = page.focusText !== undefined
+      ? page.focusText
+      : page.text.length > bodyLimit
+        ? `${page.text.slice(0, bodyLimit)}\n…（正文已截断，共 ${page.chars} 字；关键段落可能在截断之外，可再传 focus 关键词定位）`
+        : page.text;
     const text = [header, redirectText, indexText, shellText, strippedText, structureText, factsText, fieldsText, imagesText, dataText, `正文:\n${body}`]
       .filter((block) => block.length > 0)
       .join("\n\n");
