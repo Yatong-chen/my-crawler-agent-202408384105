@@ -104,6 +104,19 @@ function strongTokens(text: string): string[] {
 
 function anchoredIn(text: string, ledger: EvidenceLedger): boolean {
   const probe = text.replace(/\s+/g, " ").slice(0, 80);
+  /**
+   * 单个数字不能走“单字豁免”。
+   *
+   * “2”“6”这种一位数在材料里到处都是（页码、日期、章节号），也正因为如此，
+   * 它们要么在读数里真的读到过（图上第几个点），要么作为独立数字出现在正文里——
+   * 否则就是凭印象写的（实测折线图题里模型报了两个没读到的 epoch，照样被放行）。
+   */
+  if (/^\d{1,3}$/.test(probe)) {
+    const value = [Number(probe)];
+    // 读过图就别拿正文凑：正文里的“2”多是页码/日期，正是要拦的假出处
+    if (ledger.hasVision()) return ledger.supportsOrdinalFromVision(value) !== null;
+    return ledger.supportsStandaloneNumber(value) !== null;
+  }
   // 单字豁免：“是/无/中”到处都能撞上，核了也没有区分度
   if (probe.length < 2) return true;
   /**
@@ -129,9 +142,18 @@ function anchoredIn(text: string, ledger: EvidenceLedger): boolean {
   return false;
 }
 
-/** 答案里的“一个小问的答案”：按分号/句号切。顿号不切——“1、2 号钟”是一段，不是一个数一个数。 */
+/**
+ * 答案里的“一个小问的答案”：按分号/句号切。顿号不切——“1、2 号钟”是一段，不是一个数一个数。
+ *
+ * 一段只有一个字时通常是噪声（“是”“无”），但**单个数字不是**：
+ * 图上读数题交出来的就是“2；6”，把它滤成“一段都没有”，答案会被当成全段无出处清掉
+ * （实测把已经读对的折线图题交成了白卷，再靠兜底把原答案顶回来）。
+ */
 export function answerSegments(answer: string): string[] {
-  return answer.split(/[；;。\n]+/).map((part) => part.trim()).filter((part) => part.length >= 2);
+  return answer
+    .split(/[；;。\n]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 2 || /^\d{1,3}$/.test(part));
 }
 
 /**
@@ -193,12 +215,38 @@ function romanizedNameAnchored(segment: string, ledger: EvidenceLedger): boolean
 }
 
 /** 这一段能不能在正文里站住：任一形态有出处即可，返回站得住的写法。 */
+/**
+ * 答案里的“序号/坐标点集合”：`2、6`、`第 2、第 6 个`、`2,6`、`2 和 6`、`第 2 和第 6 个 epoch`。
+ *
+ * 图上读数题交出来就是这种写法（横轴第几个点、第几名、哪几期）。正文里没有“2、6”这三个字，
+ * 按字面核一定判无出处——实测把一张已经读对的折线图答案清成了白卷。
+ * 只认“整段除了数字和连接词之外没有别的字”，叙述句不走这条路（那些仍按字面核）。
+ */
+function ordinalValues(segment: string): number[] {
+  const bare = segment
+    .replace(/[（(][^）)]*[）)]/g, "")
+    .replace(/第|个|点位|点|次|轮|号|位|名|epochs|epoch|eps|ep/gi, "")
+    .replace(/和|与|及|以及|跟|、|,|，|;|；|\//g, ",")
+    .replace(/\s+/g, "");
+  if (!/^[0-9,]+$/.test(bare)) return [];
+  const parts = bare.split(",").filter((part) => part.length > 0);
+  if (parts.length === 0 || parts.some((part) => !/^\d{1,3}$/.test(part))) return [];
+  return [...new Set(parts.map(Number))];
+}
+
 function anchoredForm(segment: string, ledger: EvidenceLedger): string | null {
   for (const form of segmentForms(segment)) {
     if (anchoredIn(form, ledger)) return form;
   }
   // 跨文字体系的人名：中文答案 ↔ 英文正文里的拉丁转写
   if (romanizedNameAnchored(segment, ledger)) return segment;
+  // 图上读数得到的序号集合：出处落在“读数里读到过这个序号”上（见 supportsOrdinalFromVision）
+  const ordinals = ordinalValues(segment);
+  if (ordinals.length > 0) {
+    if (ledger.supportsOrdinalFromVision(ordinals) !== null) return segment;
+    // 一次图都没读的纯文本题：这些数作为独立数字出现在正文里也算出处（读过图就不许走这条）
+    if (!ledger.hasVision() && ledger.supportsStandaloneNumber(ordinals) !== null) return segment;
+  }
   return null;
 }
 

@@ -53,6 +53,42 @@ function numbersIn(text: string): Set<number> {
   return found;
 }
 
+/** 读数里的“没读到”行：这种行里的数字是缺口标记，不是读到的值。 */
+const MISSING_MARK = /不清|看不清|不确定|无法|不在图内|未见|没有|未给出|读不出|不相关|忽略/;
+/**
+ * 把读数里的“没读到”行整行去掉。
+ *
+ * 读数是分块给的（“左段放大”“右段放大”），没覆盖到的刻度会写成“6：不清（不在图内）”。
+ * 这种行只能当“还没核到”的线索，绝不能当出处——否则答案里的数字能从缺口标记里撞出来。
+ */
+export function stripUnreadLines(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => !MISSING_MARK.test(line))
+    .join("\n");
+}
+/** 读数行的痕迹：小数刻度或比较结论。只有“第 2 步”这种说明句的行不具备它们。 */
+const READING_MARK = /\d\.\d|高于|大于|超过|多过|低于|少于|above|below|higher|lower|greater|more than/;
+
+/**
+ * 这一条读数里，这个数字有没有以“读到的值”的形式出现过。
+ *
+ * 数字必须独立：`0.62` 里的 2、`2026` 里的 2 都不算——和 supportsNumberFromPage 同一个理由。
+ * 而且它所在的那一行要带读数痕迹（小数或比较结论）：读数文本里也常写“第 2 步：放大左段”，
+ * 那一行的 2 不是图上读出来的值。带“不清/不在图内”的行直接排除：那是没读到。
+ */
+function ordinalOnReadingLine(text: string, value: number): boolean {
+  const standalone = new RegExp(`(?<![\\d.])${value}(?![\\d])`);
+  for (const raw of text.split(/\n|。|；|;/)) {
+    const line = raw.trim();
+    if (line.length === 0) continue;
+    if (!standalone.test(line)) continue;
+    if (MISSING_MARK.test(line)) continue;
+    if (READING_MARK.test(line)) return true;
+  }
+  return false;
+}
+
 export class EvidenceLedger {
   private readonly entries: LedgerEntry[] = [];
   /** 归一化后的正文，按条缓存，避免每核对一行都重算一遍几十 KB 字符串。 */
@@ -89,7 +125,9 @@ export class EvidenceLedger {
 
   /** 记一条证据。同一个 URL + 同一段开头视为同一条，避免分页/重抓把账本撑爆。 */
   add(entry: { url: string; title?: string; text: string; kind: LedgerEntry["kind"] }): void {
-    const text = entry.text.trim();
+    // 读数里的“没读到”行不能进账本：那一行写的是缺口（“2：不清/不在图内”），不是读到的值。
+    // 留着它，答案“2、6”就能从“结论：第 2、6 个 epoch 不在可见范围内”里撞出一个假出处。
+    const text = (entry.kind === "vision" ? stripUnreadLines(entry.text) : entry.text).trim();
     if (text.length === 0) return;
     const key = `${entry.url}\u0000${text.slice(0, 120)}`;
     if (this.seen.has(key)) return;
@@ -147,6 +185,49 @@ export class EvidenceLedger {
       if (this.entries[i].kind === "search") continue;
       const found = numbersIn(this.entries[i].text);
       if (values.every((value) => found.has(value))) return this.entries[i];
+    }
+    return null;
+  }
+
+  /** 本轮有没有读过图：读过图时，一位数答案只能落在读数上，不能拿正文里的页码凑出处。 */
+  hasVision(): boolean {
+    return this.entries.some((entry) => entry.kind === "vision");
+  }
+
+  /**
+   * 这个数有没有以“独立数字”出现在正文里。
+   *
+   * 和 supportsNumberFromPage 的区别：那边按数值相等判（573.30 = 573.3），
+   * 一位数用它会撞上 `L2`、`2026`、`0.26` 里的那一位——`L2` 就给“2”当了出处。
+   * 序号型答案（“2、6”）要的是“正文里确实写了第 2、第 6”，数字必须独立成词。
+   */
+  supportsStandaloneNumber(values: readonly number[]): LedgerEntry | null {
+    if (values.length === 0) return null;
+    for (const entry of this.entries) {
+      if (entry.kind === "search") continue;
+      const hit = values.every((value) => new RegExp(`(?<![\\dA-Za-z.])${value}(?![\\dA-Za-z.])`).test(entry.text));
+      if (hit) return entry;
+    }
+    return null;
+  }
+
+  /**
+   * 序号型答案（“2、6”“第 2、第 6 个”）在图证据上的出处。
+   *
+   * 图上读数题交出来的就是这种写法：横轴第几个点、第几名、哪几期。
+   * 而正文里永远没有“2、6”这三个字——按字面核必然判无出处，
+   * 实测就把一张折线图读对了的答案清成白卷。出处应该落在“读数里确实出现过这个序号”上。
+   *
+   * 判据用“独立数字 + 读数行”两道：
+   *   ① 数字要独立出现：`0.62` 里的 2、`2026` 里的 2 都不算（和 supportsNumberFromPage 同一个理由）；
+   *   ② 同一行还要有读数的痕迹（小数、比较词），否则“第 2 步”“6 张图”这类说明句也能给出处。
+   * 另加一道否定词排除：读数里写“2：不清（不在图内）”的行不能当出处——那种行是“没读到”，不是“读到了”。
+   */
+  supportsOrdinalFromVision(values: readonly number[]): LedgerEntry | null {
+    if (values.length === 0) return null;
+    for (const entry of this.entries) {
+      if (entry.kind !== "vision") continue;
+      if (values.every((value) => ordinalOnReadingLine(entry.text, value))) return entry;
     }
     return null;
   }

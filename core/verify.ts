@@ -425,8 +425,8 @@ export function extractEvidenceAnswer(question: string, evidence: readonly strin
   }
 
   if (PERCENT_QUESTION.test(question)) {
-    const percent = /(\d[\d,]*(?:\.\d+)?)\s*[%％]/.exec(haystack);
-    if (percent !== null) return `${percent[1]}%`;
+    const bound = boundPercent(question, haystack);
+    if (bound.length > 0) return bound;
   }
 
   // 时间题：优先取页面里“活动/报告时间”这类实际发生时间，没有就取第一个完整年月日
@@ -443,6 +443,215 @@ export function extractEvidenceAnswer(question: string, evidence: readonly strin
   if (ranked.length > 0) return ranked;
 
   return "";
+}
+
+/** 百分比四处出现的形态：`3%`、`3.5 ％`、`1,234%`。 */
+const PERCENT_PATTERN = /(\d[\d,]*(?:\.\d+)?)\s*[%％]/g;
+/** 口径绑定窗口：百分比前后各取多少字符算“同一句话”。 */
+const PERCENT_WINDOW = 160;
+/** 口径词离数字多远还认：超过这个距离就是别处的数，不是这个口径的数。 */
+const PERCENT_BIND_DISTANCE = 120;
+
+type PercentHit = {
+  readonly value: string;
+  readonly at: number;
+  /** 数字在窗口里的位置，用来算口径词到数字的距离。 */
+  readonly offset: number;
+  readonly text: string;
+};
+
+function percentHits(haystack: string): PercentHit[] {
+  const hits: PercentHit[] = [];
+  PERCENT_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PERCENT_PATTERN.exec(haystack)) !== null) {
+    const from = Math.max(0, match.index - PERCENT_WINDOW);
+    const to = Math.min(haystack.length, match.index + PERCENT_WINDOW);
+    hits.push({
+      value: match[1],
+      at: match.index,
+      offset: match.index - from,
+      text: haystack.slice(from, to).toLowerCase(),
+    });
+  }
+  return hits;
+}
+
+/**
+ * 问句里的口径词：题目问的是哪一路数值（宽过滤 broad filter，而不是窄过滤 narrow filter）。
+ *
+ * 两个来源：括号夹注（`宽过滤（broad filter）` 取中文头 + 英文词组）和题面里的英文连续词组。
+ * 这里只负责“候选”，能不能用于区分由调用方按窗口分布决定。
+ */
+function askQualifiers(question: string): string[] {
+  const out = new Set<string>();
+  for (const match of question.matchAll(/([\u4e00-\u9fa5]{2,12})\s*[（(]([^）)]{2,60})[）)]/g)) {
+    out.add(match[1]);
+    const words = match[2].match(/[A-Za-z][A-Za-z0-9'’-]*/g) ?? [];
+    if (words.length >= 2) out.add(words.slice(0, 2).join(" "));
+    for (const word of words) if (word.length >= 4) out.add(word);
+  }
+  for (const run of question.matchAll(/[A-Za-z][A-Za-z0-9'’-]*(?:\s+[A-Za-z][A-Za-z0-9'’-]*)+/g)) {
+    const words = run[0].split(/\s+/);
+    for (let i = 0; i < words.length; i++) {
+      if (i + 1 < words.length) out.add(`${words[i]} ${words[i + 1]}`);
+      if (i + 2 < words.length) out.add(`${words[i]} ${words[i + 1]} ${words[i + 2]}`);
+    }
+  }
+  return [...out].map((token) => token.toLowerCase()).filter((token) => token.length >= 2);
+}
+
+/**
+ * 只在“有的窗口有、有的窗口没有”的口径词才算数。
+ * `Anthropic`/`token` 这种到处都是的词对区分口径没有意义，留着只会把分数拉平。
+ *
+ * 口径词按长度从长到短排：`broad filter` 比 `filter` 更specific，
+ * 同一句里既写 narrow filter 又写 broad filter 时，只有长词组分得开口径。
+ */
+function discriminatingQualifiers(question: string, windows: readonly string[]): string[] {
+  if (windows.length < 2) return [];
+  return askQualifiers(question)
+    .filter((token) => {
+      const present = windows.filter((window) => window.includes(token)).length;
+      return present > 0 && present < windows.length;
+    })
+    .sort(compareQualifierPriority);
+}
+
+/**
+ * 口径词的优先级：词组 > 单词。
+ *
+ * 实测（同一页）：`spontaneous misalignment from 1-2%` 里，题面取到的单词 `misalignment`
+ * 离 2% 只有 7 个字符，比 `broad filter` 离 3% 的 20 个字符还近——只按距离排就把 2% 认成答案。
+ * 单词多半是话题词，词组才是“修饰这个数的口径”，所以词组一律排在单词前面。
+ */
+function compareQualifierPriority(left: string, right: string): number {
+  const phrase = (token: string): number => (/[\u4e00-\u9fa5]/.test(token) || /\s/.test(token) ? 0 : 1);
+  const byKind = phrase(left) - phrase(right);
+  if (byKind !== 0) return byKind;
+  return right.length - left.length;
+}
+
+/** 口径词在这个数字**之前**最近一次出现的位置离它多远；没出现就不算（返回无穷）。 */
+function qualifierGapBefore(hit: PercentHit, token: string): number {
+  let best = Number.POSITIVE_INFINITY;
+  let from = 0;
+  for (;;) {
+    const at = hit.text.indexOf(token, from);
+    if (at < 0) break;
+    const end = at + token.length;
+    if (end <= hit.offset) {
+      const gap = hit.offset - end;
+      if (gap < best) best = gap;
+    }
+    from = at + token.length;
+  }
+  return best;
+}
+
+/** 口径词在这个数字**之后**最近一次出现的位置离它多远。 */
+function qualifierGapAfter(hit: PercentHit, token: string): number {
+  let best = Number.POSITIVE_INFINITY;
+  let from = 0;
+  for (;;) {
+    const at = hit.text.indexOf(token, from);
+    if (at < 0) break;
+    if (at >= hit.offset) {
+      const gap = at - hit.offset;
+      if (gap < best) best = gap;
+    }
+    from = at + token.length;
+  }
+  return best;
+}
+
+/**
+ * 材料里离口径词最近的那个百分比。
+ *
+ * 两层优先：先按口径词的具体程度（`broad filter` 优先于通用的 `filter`），再按距离。
+ * 只按距离排会让 0.15% 这种“前面挨着通用 filter”的数字压过“前面写着 broad filter”的 3%。
+ * 只认前置写法（`a broad filter removed 3%`）；整页都没有前置写法时，才退一步认反向写法——
+ * 反着认会让同一句里 0.15% 也沾上后面的 broad filter（中间只隔十来个字符）。
+ */
+function nearestQualifiedHit(hits: readonly PercentHit[], qualifiers: readonly string[]): PercentHit | null {
+  for (const afterOnly of [false, true]) {
+    for (const token of qualifiers) {
+      let best: PercentHit | null = null;
+      let bestGap = Number.POSITIVE_INFINITY;
+      for (const hit of hits) {
+        const gap = afterOnly ? qualifierGapAfter(hit, token) : qualifierGapBefore(hit, token);
+        if (gap <= PERCENT_BIND_DISTANCE && gap < bestGap) {
+          best = hit;
+          bestGap = gap;
+        }
+      }
+      if (best !== null) return best;
+    }
+  }
+  return null;
+}
+
+/**
+ * 同页多值题的口径绑定：百分比必须落在问句限定的那个口径附近，不能拿全材料第一个。
+ *
+ * 实测（Anthropic 预训练数据博客）：题目问“宽过滤（broad filter）移除了多少 token 比例”，
+ * 同一页里有窄过滤 0.15%、宽过滤 3%、未过滤 1–2%、生产模型 25%/16%……出口的
+ * “材料里第一个百分比”抽到 8%（页面别处的数字），答案口径整个错位。
+ *
+ * 判据不是“窗口里出现过口径词”——`A narrow filter removed 0.15% ... and a broad filter removed 3%`
+ * 这一句里两个词都在，谁都会被判成“出现过”；也不只是距离——反着算 0.15% 反而离 broad filter 更近。
+ * 认的是“口径词写在前面、数字跟着”的那一处。
+ * 只有一个百分比时保持原行为；口径词和哪个数都对不上时返回空串——宁可不给值。
+ */
+export function boundPercent(question: string, haystack: string): string {
+  const hits = percentHits(haystack);
+  if (hits.length === 0) return "";
+  if (hits.length === 1) return `${hits[0].value}%`;
+  const asked = askQualifiers(question);
+  let qualifiers = discriminatingQualifiers(question, hits.map((hit) => hit.text));
+  if (qualifiers.length === 0) {
+    // 整页只有一两句时，所有口径词在每处都看得到，“区分度”判不出来；
+    // 这时退回“按具体程度 + 前置”取最近的那个，不能直接抓第一个
+    if (asked.length === 0) return `${hits[0].value}%`;
+    // 题目点了口径（`宽过滤（broad filter）`），材料里却一个口径词都没有：
+    // 说明这页根本没在讲题目问的那件事，别把页面里的第一个数字当答案
+    if (!hits.some((hit) => asked.some((token) => hit.text.includes(token)))) return "";
+    qualifiers = [...asked].sort(compareQualifierPriority);
+  }
+  const bound = nearestQualifiedHit(hits, qualifiers);
+  if (bound === null) return "";
+  return `${bound.value}%`;
+}
+
+/**
+ * 口径核对：答案给的百分比，在材料里没有挨着题目限定的口径词，而别的数字紧挨着它时，
+ * 把这个口径下的字面值摆给模型看。只报告、不改写答案。
+ */
+export function checkNumberQualifier(
+  question: string,
+  answer: string,
+  evidence: readonly string[],
+): string | null {
+  if (!PERCENT_QUESTION.test(question)) return null;
+  const percent = /^(\d[\d,]*(?:\.\d+)?)\s*[%％]$/.exec(answer.trim());
+  if (percent === null) return null;
+  const haystack = evidence.join("\n");
+  const hits = percentHits(haystack);
+  if (hits.length < 2) return null;
+  const qualifiers = discriminatingQualifiers(question, hits.map((hit) => hit.text));
+  if (qualifiers.length === 0) return null;
+  const target = nearestQualifiedHit(hits, qualifiers);
+  if (target === null) return null;
+  // 参考答案的就是口径对上的那一个，别再打回
+  if (target.value === percent[1]) return null;
+  // 自己答的这个值在材料里就没出现过，属于“无出处”，交给别的核验，不要重复报
+  if (!hits.some((hit) => hit.value === percent[1])) return null;
+  const snippet = haystack
+    .slice(Math.max(0, target.at - 60), target.at + 40)
+    .replace(/\s+/g, " ")
+    .trim();
+  return `你答的是 ${percent[1]}%，但材料里紧挨着「${qualifiers[0]}」的是 ${target.value}%（原文：…${snippet}…）。`
+    + "同一页有多个口径不同的数值，请按题目问的那个口径重取，别拿别的口径的数当答案。";
 }
 
 /**
@@ -609,22 +818,48 @@ export function checkMultiValueCompleteness(
  * 这样能避开“北京和上海哪个更早”这种并列的是对象、答案本来就只有一个值的问法。
  * 长叙述由 subjectCoverageHint 负责，两者不会同时触发。
  */
-export function checkSubAnswerCount(question: string, answer: string): string | null {
+/**
+ * 题面在一处并列问了几件事：返回下限（2），判断不了返回 0。
+ *
+ * 判据只依赖句式，不看题目内容：①并列提示词（分别/各自）+ 并列连词；
+ * 或 ②疑问词后面紧跟“X 和/与/、 Y”。“北京和上海哪个更早”这种并列的是对象、
+ * 答案本来就只有一个值的问法不会命中（疑问词在连词之后）。
+ */
+export function parallelAskCount(question: string): number {
   const hasParallelCue = /分别|各自|各是/.test(question) && /和|与|、|以及|跟/.test(question);
   const asksTwoThings = /(?:哪(?:个|些|一)|什么|多少|几|何)[^，。；？]{0,16}[和与、]/.test(question);
-  if (!hasParallelCue && !asksTwoThings) return null;
+  return hasParallelCue || asksTwoThings ? 2 : 0;
+}
+
+/** 答案按“项间分隔符”切成项：分号/换行才是项间分隔，顿号与逗号常是项内的并列。 */
+function answerItemCount(text: string): number {
+  return text
+    .split(/[；;\n]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !/。$/.test(part))
+    .length;
+}
+
+export function checkSubAnswerCount(question: string, answer: string): string | null {
+  if (parallelAskCount(question) === 0) return null;
   const value = answer.trim().replace(/[。.]$/, "");
-  if (value.length === 0 || value.length > 20) return null;
-  // 里面已经有分隔符，说明模型至少写了两项，交给别的规则判断
-  if (/[；;、，,]/.test(value)) return null;
+  if (value.length === 0 || value.length > 60) return null;
+  /**
+   * 判据从“有没有分隔符”改成“按项间分隔符数了几项”。
+   *
+   * 以前只要答案里出现逗号/顿号就放行，于是“10^27：ronna，R”被当成两项——
+   * 实际上它只答了题面并列问的两个对象里的一个，另一项（10^-30 → quecto）整段没写，
+   * 判分按位置比就少一整个小问的分。
+   */
+  if (answerItemCount(value) >= 2) return null;
 
   const plan = planSubjects(question);
   if (plan.subjects.length >= 2) {
     return `题目要按 ${plan.subjects.length} 项分别作答（${plan.subjects.join("、")}），答案只给了一项（${value}）。`
       + "请为每一项各写一个结果，用「；」分隔；某一项材料里确实没有时，也按材料里最可信的写法给出来，不要只答一半。";
   }
-  return `题目在一处问了并列的两件事（“和/与”连起来的那些），答案却只有一项（${value}）。`
-    + "请把每一件各写一个结果（用「；」分隔）；只有确实只问一件事时，才交这一个值。";
+  return `题目在一处并列问了至少两件事（“和/与”连起来、又要求“分别”作答），答案却只有一项（${value}）。`
+    + "请把每一件各写一个结果（用「；」分隔），并带上对应的对象名；只有确实只问一件事时，才交这一个值。";
 }
 
 /** 顺序枚举：“第一篇…另一篇…”“第一个…第二个…”/①②。判分是按位置比的。 */

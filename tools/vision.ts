@@ -669,7 +669,7 @@ export function readChartTool(llm: LlmClient): ToolDefinition {
       return {
         text: `图片读数（视觉模型，仅依据图上可见数据）:\n图片: ${url}\n\n${reading.text}`,
         citations: [],
-        meta: { ok: true, chars: reading.text.length },
+        meta: { ok: true, chars: reading.text.length, kind: "vision" },
       };
     },
   };

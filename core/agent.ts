@@ -22,7 +22,7 @@ import { planSubjects, searchSubjectGap } from "./subjects.ts";
 import { chineseNameHints, gapHints, orgNamesFromQuestion } from "./gap.ts";
 import { rankSnippetFacts, renderSnippetFacts, snippetDateAnswer, snippetFactsOf } from "./snippet.ts";
 import type { SnippetFact } from "./snippet.ts";
-import { checkAnswerOrder, checkDateSubjectBinding, checkGrounding, checkNameGrounding, checkSubjectGrounding, extractBoundDates, extractEvidenceAnswer, requiredSubAnswers, reviewAnswer } from "./verify.ts";
+import { checkAnswerOrder, checkDateSubjectBinding, checkGrounding, checkNameGrounding, checkNumberQualifier, checkSubAnswerCount, checkSubjectGrounding, extractBoundDates, extractEvidenceAnswer, parallelAskCount, requiredSubAnswers, reviewAnswer } from "./verify.ts";
 import type { EvidenceProfile } from "./verify.ts";
 import { hasToolCallMarkup, parseDsmlToolCalls, stripToolCallMarkup } from "./dsml.ts";
 import type { ChatOptions, LlmClient, LlmReply, LlmToolCall } from "./llm.ts";
@@ -494,6 +494,10 @@ export class MinimalAgent {
    * 所以判定结果自己带开关，不靠事后重算一句已经换过的答案。
    */
   private evidenceFailed = false;
+  /** 出口层要看得见这个开关：验收判过“无出处”，出口就不许再回填任何草稿/字面值。 */
+  get evidenceVetoed(): boolean {
+    return this.evidenceFailed;
+  }
   /**
    * 本轮的输出契约：形状、列、缺值写法、条目量级、需要的能力。
    * 它是本题唯一的“题型”来源——工具披露、时间预算、答案整形、交卷校验都读它。
@@ -618,6 +622,9 @@ export class MinimalAgent {
    * 只做格式归一，不从材料里“猜”答案——猜出来的值等于替模型作答。
    */
   salvage(): string {
+    // 验收已经判过“答案在材料里无出处”：这时把模型此前那句话抢救出来，等于把判定作废。
+    // 实测知乎题就是这样——答案“历史”被判无出处清空，出口又从“模型此前说过的短答”里捞了回来。
+    if (this.evidenceFailed) return "";
     // 抢救出来的内容也要先剔掉工具调用标记，否则等于把“半截调用”交上去
     const text = stripToolCallMarkup(this.lastAssistantText);
     if (text.trim().length === 0) return "";
@@ -632,6 +639,8 @@ export class MinimalAgent {
    * 只做“材料里出现过什么就抄什么”，不猜。
    */
   literalAnswer(): string {
+    // 同一把锁：判过“无出处”之后，“从材料里随手抄一个字面值”就是替模型编答案。
+    if (this.evidenceFailed) return "";
     if (this.evidenceRef.length > 0) {
       const fromEvidence = extractEvidenceAnswer(this.question, this.evidenceRef);
       if (fromEvidence.length > 0 && !isNonAnswer(fromEvidence)) return fromEvidence;
@@ -1022,6 +1031,11 @@ export class MinimalAgent {
           ? checkDateSubjectBinding({ answer: draft, evidence, subjects: plan.subjects })
           : null;
         if (bindingHint !== null && !hints.includes(bindingHint)) hints.push(bindingHint);
+        // 口径错位：同一页有多个百分比，答的那个没落在题目限定的口径里（宽过滤 vs 窄过滤）
+        const qualifierHint = draft.trim().length > 0 && !planDraft
+          ? checkNumberQualifier(cleanQuery, draft, evidence)
+          : null;
+        if (qualifierHint !== null && !hints.includes(qualifierHint)) hints.push(qualifierHint);
 
         /**
          * 验收：形状、覆盖、出处、整列缺失。和自检共用同一个回路——
@@ -1345,6 +1359,12 @@ export class MinimalAgent {
     const grounding = dropUngroundedSegments(answer, this.contract, this.ledger);
     const before = answer.trim();
     const after = grounding.kept.join("；");
+    /**
+     * 一段都没切出来（清单题、没有一级正文、答案被整形成空）时，dropUngroundedSegments
+     * 是“跳过核对”，不是“全段都被剔掉”。这两种以前共用一个返回值，
+     * 于是“跳过”被读成“清空”，答案被交给兜底再顶回来——这一层要么真剔，要么别动。
+     */
+    if (grounding.kept.length === 0 && grounding.dropped.length === 0) return answer;
     if (grounding.dropped.length === 0 && after === before) return answer;
     if (grounding.kept.length === 0) {
       notes.push(`答案的每一段在材料里都找不到出处，已清空，交给兜底：${grounding.dropped.slice(0, 2).join("；")}`);
@@ -1437,6 +1457,12 @@ export class MinimalAgent {
     // 顺序枚举题：收口时再确认一次“按提问顺序写”，两个值都对但顺序颠倒是直接判错
     const orderHint = checkAnswerOrder(input.question, current.length > 0 ? current : answer, { firstTime: false });
     if (orderHint !== null) hints.push(orderHint);
+    // 并列问的两件事只答了一件：收口这一轮没有检索机会了，但可以把已定位的材料补齐第二项
+    const subCountHint = checkSubAnswerCount(input.question, current.length > 0 ? current : answer);
+    if (subCountHint !== null) hints.push(subCountHint);
+    // 口径错位：答案的百分比不在题目限定的那个口径里（收口这轮改不动取证，但能改口径）
+    const qualifierHint = checkNumberQualifier(input.question, current.length > 0 ? current : answer, input.evidence);
+    if (qualifierHint !== null) hints.push(qualifierHint);
     // 姓名类答案先要有出处：音译出来的名字看着像答案，判分却是错的
     const nameHint = checkNameGrounding(input.question, current.length > 0 ? current : answer, input.evidence);
     if (nameHint !== null) hints.push(nameHint);
@@ -1483,7 +1509,7 @@ export class MinimalAgent {
      * 顺序枚举题的项数要求：答案必须“一项对一项”，少一项就是丢一整个小问的分。
      * 收口这几步都要拿它当验收条件，不然“只答对一个”会被当成合格答案提交。
      */
-    const needCount = requiredSubAnswers(input.question);
+    const needCount = Math.max(requiredSubAnswers(input.question), parallelAskCount(input.question));
     const segmentCount = answerItems;
     const complete = (text: string): boolean => needCount === 0 || segmentCount(text) >= needCount;
     /** 项数不够但值是对的答案：留到最后当兜底，别为了凑数把它扔掉。 */
@@ -1510,8 +1536,9 @@ export class MinimalAgent {
             notes.push(`收口答案只给了 ${segmentCount(settled)} 项，题目要 ${needCount} 项，已要求补齐`);
           }
 
-          // 判分只看字符串：写“不详/无法确定”等于交白卷，再逼一次候选值
-          if (deadline - Date.now() > 8_000) {
+          // 判分只看字符串：写“不详/无法确定”等于交白卷，再逼一次候选值。
+          // 但验收已判过“无出处”时不逼：那等于让模型把刚被判掉的答案再猜一遍。
+          if (!this.evidenceFailed && deadline - Date.now() > 8_000) {
             const rescue = await this.boundedChat(
               [...input.conversation, { role: "user", content: CANDIDATE_INSTRUCTION }],
               { timeoutMs: Math.max(1_500, Math.min(deadline - Date.now() - 800, CALL_CEILING_MS)) },
@@ -1778,6 +1805,10 @@ export class MinimalAgent {
           ].join("\n"),
         });
         evidence.push(reading.text);
+        // 读数也要进账本：这是“打开过的那张图上，我确实读到了这些值”。
+        // 以前只放进对话和 evidence，核出处时账本里什么都没有——
+        // 折线图读对了 epoch 编号（“2、6”），正文里当然没有这三个字，答案就被当成幻觉清空。
+        this.ledger.add({ url, title: "图片读数", text: reading.text, kind: "vision" });
         // 数值题已经读到足够多的数字：不必再把这一页剩下十几张示意图扫一遍。
         // 剩下的视觉额度留给模型自己用 read_chart 补读，比系统盲扫更划算。
         if (isNumericQuestion(this.question) && distinctNumbers(reading.text) >= 4) {
@@ -2254,6 +2285,8 @@ export class MinimalAgent {
         ? "search"
         : meta.kind === "table" || meta.kind === "list"
           ? "table"
+          // 读图工具的返回是“图上的读数”，记成 vision：它是一级证据，但不是网页正文
+          : meta.kind === "vision" ? "vision"
           // 抓取失败/被拦的提示语不是证据：它只说“没拿到”，不说“页面上有什么”
           : meta.ok === false ? "notice" : "page",
     });
@@ -2725,7 +2758,8 @@ function answerItems(text: string): number {
   return (text ?? "")
     .split(/[；;]/)
     .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0 && !/[。，,]/.test(segment)).length;
+    // 项内可以有顿号/逗号（“ronna，R”是一项里的词头+符号）；只有整句叙述才不算一项
+    .filter((segment) => segment.length > 0 && segment.length <= 30 && !/。/.test(segment)).length;
 }
 
 /**

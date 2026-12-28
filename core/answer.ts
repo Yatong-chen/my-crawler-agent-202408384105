@@ -216,6 +216,17 @@ export function isNonAnswer(text: string): boolean {
 }
 
 /**
+ * 纯数值并列答案的分隔符统一成顿号（“2；6”→“2、6”，“2,6”→“2、6”）。
+ *
+ * 判分要的是那几个序号本身，模型换行时写成分号只是习惯。
+ * 只在“整行只有数字和分隔符”时动手：`1,234.5`、`2024-08-01` 这类含小数点/连字符的写法一律不碰。
+ */
+export function unifyNumericListSeparators(text: string): string {
+  if (!/^[\d\s；;，,、]+$/.test(text) || !/\d/.test(text)) return text;
+  return text.replace(/\s*[；;，,]\s*/g, "、").replace(/\s+/g, "");
+}
+
+/**
  * 把模型输出压成「可直接判分」的一行答案。
  * 判分只看答案本身，长篇解释、引用编号、分点都会导致匹配失败。
  */
@@ -234,6 +245,10 @@ export function toTerseAnswer(raw: string): string {
     // 判分要精确值，"约 5.6 万"这类模糊前缀先去掉
     .replace(/^(约|大约|约为|大概是|接近|超过|多于|不到|近)\s*/, "")
     .trim();
+
+  // 纯数值并列答案（“2；6”“2,6”“2 和 6”整理后的写法）统一成分隔符：
+  // 判分要的是那几个序号本身，模型换行时写成分号只是习惯，不该改变答案形态。
+  text = unifyNumericListSeparators(text);
 
   text = stripNarrativeHead(text)
     .replace(/[。]\s*$/, "")

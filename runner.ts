@@ -16,7 +16,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config as loadEnv } from "dotenv";
 import { CHART_QUESTION, MinimalAgent } from "./core/agent.ts";
-import { isNonAnswer } from "./core/answer.ts";
+import { isNonAnswer, unifyNumericListSeparators } from "./core/answer.ts";
 import { hasImageAttachments } from "./core/attachment.ts";
 import { stripToolCallMarkup } from "./core/dsml.ts";
 import { LlmClient, llmUsage, resolveLlmConfig } from "./core/llm.ts";
@@ -134,20 +134,35 @@ function finalize(answer: string): void {
   const cleaned = stripToolCallMarkup(answer, { keepLines: answer.includes("\n") }).trim();
   let text = cleaned.length > 0 ? cleaned : answer.trim();
   if (text.length === 0 || isNonAnswer(text)) {
-    // 先退回模型此前说过的短答，再从材料里抽一个可核对的字面值，最后才认输
-    const rescued = agent?.salvage() ?? "";
-    if (rescued.length > 0 && !isNonAnswer(rescued)) {
-      diagnostics.notes.push("出口答案不是有效答案，已改用模型此前说出的短答");
-      text = rescued;
+    /**
+     * 验收已经判过“答案在材料里无出处”时，出口不许再捞任何东西。
+     *
+     * 这一层以前是反幻觉的漏口：agent 里判无出处→清成“无法确认”，
+     * 走到这里又被“模型此前说过的短答”顶回去，平台看到的是一个没有任何出处的值
+     * （实测知乎题交出去的就是摘要里凑的“历史”）。
+     */
+    if (agent?.evidenceVetoed === true) {
+      diagnostics.notes.push("验收已判定答案在材料里无出处，出口不再回填旧草稿，按无法确认交付");
+      text = "无法确认";
     } else {
-      const literal = agent?.literalAnswer() ?? "";
-      if (literal.length > 0 && !isNonAnswer(literal)) {
-        diagnostics.notes.push("出口答案不是有效答案，已改用材料里出现过的字面值");
-        text = literal;
+      // 先退回模型此前说过的短答，再从材料里抽一个可核对的字面值，最后才认输
+      const rescued = agent?.salvage() ?? "";
+      if (rescued.length > 0 && !isNonAnswer(rescued)) {
+        diagnostics.notes.push("出口答案不是有效答案，已改用模型此前说出的短答");
+        text = rescued;
+      } else {
+        const literal = agent?.literalAnswer() ?? "";
+        if (literal.length > 0 && !isNonAnswer(literal)) {
+          diagnostics.notes.push("出口答案不是有效答案，已改用材料里出现过的字面值");
+          text = literal;
+        }
       }
     }
   }
   if (text.length === 0) text = "无法确定";
+  // 纯数值并列答案的分隔符在这一层也统一一次：不管答案从哪条路走到出口
+  // （收口、兜底、看门狗），判分看到的形式都该是“2、6”而不是“2；6”
+  text = unifyNumericListSeparators(text);
 
   // 产物：写失败就不提交，避免平台读到不可读的文件
   const outputs: { path: string; content: string }[] = [];
