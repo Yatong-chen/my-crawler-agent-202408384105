@@ -203,6 +203,20 @@ function trip(reason: string): void {
 }
 
 /**
+ * 限流型冷却：只歇一小会儿，不是把整条通道停半小时。
+ *
+ * 429 在**额度充足时**通常只是速率限制（免费层按分钟限并发），撞一次就锁 30 分钟，
+ * 会让后面十几道题全部退化成“只有检索摘要”。重试已经用尽还 429，才按短冷却等一波。
+ */
+function tripRateLimited(reason: string): void {
+  const current = loadState();
+  const cooldown = Math.max(intEnv("FIRECRAWL_429_COOLDOWN_MIN", 2), 1) * 60_000;
+  current.blockedUntil = Date.now() + cooldown;
+  saveState();
+  console.warn(`[firecrawl] 限流冷却 ${Math.round(cooldown / 60_000)} 分钟（重试已用尽）：${reason}`);
+}
+
+/**
  * 额度耗尽时是否允许降级到无 key 免费层。
  *
  * 带 key 的套餐额度是**月度**周期（不是每天重置），额度一满，整条通道会被熔断挡住，
@@ -274,12 +288,16 @@ function isFatalStatus(status: number): boolean {
 /**
  * 致命状态的处理：
  *   - 402/401/403（额度耗尽、key 失效）→ 降级到无 key 免费层，不整条停摆；
- *   - 429（限流）→ 无 key 层也会限流，仍按熔断处理；
+ *   - 429（限流）→ 只做短冷却，等速率窗口过去；
  *   - 已经身在匿名模式还失败 → 说明免费层也不可用，只能熔断。
  */
 function handleFatal(status: number, reason: string): void {
   if (status !== 429 && !isAnonymousMode() && keylessFallbackEnabled()) {
     switchToAnonymous(`${status === 402 ? "额度耗尽" : `HTTP ${status}`}：${reason.replace(/\s+/g, " ").slice(0, 120)}`);
+    return;
+  }
+  if (status === 429 && !isAnonymousMode()) {
+    tripRateLimited(reason);
     return;
   }
   trip(reason);
@@ -434,10 +452,18 @@ export async function firecrawlScrape(
       if (!response.ok || payload === null || (payload.success === false && !hasBody)) {
         const reason = payload?.error ?? (hasBody ? "" : `HTTP ${response.status}`);
         counters.failures += 1;
-        if (isFatalStatus(response.status)) handleFatal(response.status, reason);
+        const willRetry = attempt + 1 < maxAttempts && retryableStatus(response.status);
+        /**
+         * 429 先退回重试，重试仍被限才短冷却。
+         * 过去只要见到 429 就当场熔断 30 分钟，等于把“一次磕碰”升级成“半场休息”。
+         */
+        if (isFatalStatus(response.status) && !willRetry) handleFatal(response.status, reason);
         last = { ok: false, markdown: "", title: "", publishedAt: null, error: reason.length > 0 ? reason : "Firecrawl 返回空正文" };
-        // 5xx/408 是对端临时不可用，重试一次常常就好；4xx 与熔断类状态重试也是白搭
-        if (attempt + 1 < maxAttempts && retryableStatus(response.status)) continue;
+        // 5xx/408 是对端临时不可用，429 是速率窗口没过去，都等一会儿再试；其余 4xx 重试也是白搭
+        if (willRetry) {
+          await pause(response.status === 429 ? 2_000 * (attempt + 1) : 300 * (attempt + 1));
+          continue;
+        }
         return last;
       }
 
@@ -478,7 +504,7 @@ export async function firecrawlScrape(
 
 /** 5xx / 408 属于“对端临时不行”，换一次就可能好；4xx 重试没有意义。 */
 function retryableStatus(status: number): boolean {
-  return status === 408 || status >= 500;
+  return status === 408 || status === 429 || status >= 500;
 }
 
 /**
@@ -547,7 +573,11 @@ export async function firecrawlSearch(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(SEARCH_ENDPOINT, {
+    /**
+     * 检索也要能扛住一次限流：429 在额度充足时多为速率窗口，退避一次常常就通。
+     * 重试用尽仍 429 才交给 handleFatal 做短冷却。
+     */
+    let response = await fetch(SEARCH_ENDPOINT, {
       method: "POST",
       signal: controller.signal,
       headers: {
@@ -556,6 +586,20 @@ export async function firecrawlSearch(
       },
       body: JSON.stringify({ query, limit, lang: "zh" }),
     });
+    for (let retry = 1; retry <= 2 && response.status === 429; retry += 1) {
+      await pause(2_000 * retry);
+      counters.calls += 1;
+      counters.search += 1;
+      response = await fetch(SEARCH_ENDPOINT, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          ...extraHeaders(),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ query, limit, lang: "zh" }),
+      });
+    }
 
     const payload = (await response.json().catch(() => null)) as
       | {
