@@ -675,6 +675,17 @@ function isRelevant(hit: Citation, tokens: readonly string[]): boolean {
 /** 只会给出字义、拼音、笔顺的字典站，答案类问题里基本没用，压低排序。 */
 const DICTIONARY_HOSTS = /(zdic\.net|hanyuguoxue\.com|hgcha\.com|zd\.iciba\.com|dict\.youdao\.com|cidian\.|zidian\.|hanyu\.baidu\.com|guoxuedashi\.)/i;
 
+/**
+ * 词条/百科/问答/聚合入口：页面主体是“关于这个词的摘要”，正文薄、时效差。
+ * 不丢弃（有些题答案就写在词条或问答里），只压低排序，让单篇报道先上桌。
+ * 另一个原因来自实测：这类站点常拒绝匿名抓取，词条页回几百字壳，
+ * 模型按原顺序一条条点过去，一次正文都读不到。
+ */
+const REFERENCE_ENTRY = /(\/item\/|\/wiki\/|\/lemma\/|\/baike\/|\/question\/|\/answer\/|\/zhidao\/|\/wenda\/|\/tag\/)/i;
+
+/** 单篇正文形态：年月日目录、长编号、article/news/detail 段——通常就是一篇可当证据的文章。 */
+const ARTICLE_DETAIL = /(\/(?:19|20)\d{2}\/|\/\d{6,}|\/(?:article|news|content|detail|post|info)\/)/i;
+
 /** 站内搜索页：只有一堆链接、没有正文，抓下来纯浪费一次调用。 */
 function isSiteSearchUrl(url: string): boolean {
   return /(\/search|\/titlesearch|\/so\?|\/s\?|[?&](q|query|keyword|kw|wd)=)/i.test(url);
@@ -771,7 +782,12 @@ export function fuse(
       // 栏目列表页保留但降权：正文页优先，需要数条数时模型仍能拿到栏目入口
       if (isColumnListingUrl(item.url)) score *= 0.6;
       try {
-        if (new URL(item.url).pathname.replace(/\/+$/, "") === "") score *= 0.7;
+        const path = new URL(item.url).pathname;
+        // 词条/问答/聚合入口：降权但不丢，让单篇报道先上桌
+        if (REFERENCE_ENTRY.test(path)) score *= 0.75;
+        // 单篇正文形态：带年月日目录、长编号、article/news/detail 段
+        else if (ARTICLE_DETAIL.test(path)) score *= 1.15;
+        if (path.replace(/\/+$/, "") === "") score *= 0.7;
       } catch {
         // 解析不了的链接保持原分值
       }
@@ -1169,6 +1185,9 @@ export function renderHits(report: SearchReport): string {
     ].join("\n");
   }
 
+  const degenerate = isDegenerateClusters(report.hits, report.query);
+  // 退化簇与门面簇互斥：前者是“词一个都没命中”，后者是“词命中了但落点全是门面页”
+  const entityHome = !degenerate && isEntityHomeClusters(report.hits, report.query);
   const lines = report.hits.map((hit, index) => {
     const meta = [hit.siteName ?? hostOf(hit.url) ?? "", hit.publishedAt ?? "", `命中:${hit.backends.join("/")}`]
       .filter((part) => part.length > 0)
@@ -1190,7 +1209,161 @@ export function renderHits(report: SearchReport): string {
     "",
     "摘要用法：标题/摘要里出现的完整日期（年月日）、带单位的精确数值就是页面原文片段，可以直接当答案用；",
     "只有残缺值（约/多所/近期/2017年这类）或与题干里的对象对不上时，才需要打开正文页核对。",
-    ...(report.coverage < MIN_COVERAGE ? ["", lowCoverageAdvice(report.coverage)] : []),
+    ...(degenerate
+      ? ["", DEGENERATE_ADVICE]
+      : entityHome
+        ? ["", entityHomeAdvice(report.hits, report.query)]
+        : report.coverage < MIN_COVERAGE ? ["", lowCoverageAdvice(report.coverage)] : []),
+  ].join("\n");
+}
+
+/**
+ * 检索结果“退化成一簇单字词条”的检测。
+ *
+ * 实测（机房 IP + cn.bing.com）：检索「赵丽颖 红果 纠纷 进展」「王武帝 知乎 获赞」这类
+ * 以人名/称谓开头的检索式，返回的十条全是「赵（汉语汉字）_百度百科」「汉典」「赵姓」——
+ * 引擎把主体拆成了单个汉字，结果与题目毫无关系；而「红果短剧 最热」「minimax 上市 开支」
+ * 这种不以单字姓氏开头的检索式又完全正常。
+ * 判定只用“检索词里的词有没有出现在结果里”，不看站点、不认题目：
+ * 两字以上的中文词一个都没命中，就是退化簇，抓这些链接纯属浪费预算。
+ */
+export function isDegenerateClusters(hits: readonly SearchHit[], query: string): boolean {
+  if (hits.length < 3) return false;
+  const tokens = queryTokens(query).filter((token) => /[\u4e00-\u9fa5]/.test(token));
+  if (tokens.length < 2) return false;
+  const text = hits.map((hit) => `${hit.title} ${hit.snippet ?? ""}`).join(" ").toLowerCase();
+  const matched = tokens.filter((token) => text.includes(token.toLowerCase())).length;
+  return matched === 0;
+}
+
+/** 退化簇的说明：这时的正确动作是改检索式，不是抓这些链接。 */
+const DEGENERATE_ADVICE = [
+  "检索退化提示：这批结果里，检索词中的词一个都没出现在标题/摘要里——",
+  "引擎把检索式拆成了单字词条（「赵」「王」这类汉字/姓氏页），这些链接与本条题目无关，不要抓。",
+  "改法（换个写法再搜一次，不要重复同一句）：",
+  "① 把真正的对象放在最前面，别让检索式以单字姓氏开头（如「红果短剧 赵丽颖 纠纷」）；",
+  "② 给对象加英文双引号，逼引擎按整串匹配（\"赵丽颖\" \"红果\"）；",
+  "③ 换用更具体的机构/栏目名（公司全名、平台全名、栏目名）。",
+].join("\n");
+
+/**
+ * 门面页形态：站点根、一级栏目、应用商店/下载页。
+ * 这类页面没有可当证据的正文——抓下来只会读到“官方版下载”“某某官网首页”。
+ */
+export function isFacadeUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.replace(/^www\./, "");
+  const path = parsed.pathname.replace(/\/+$/, "");
+  // 应用商店/下载站的详情页：整页是版本号、截图和“立即下载”，从来没有正文
+  if (/^(\/app|\/apps|\/download|\/store|\/soft|\/android|\/ios)(\/|$)/i.test(path)) return true;
+  if (/(^|\.)(apps\.apple\.com|play\.google\.com|appgallery\.huawei\.com|app\.mi\.com)$/.test(host)) return true;
+  if (/\/(appstore|app-detail|appdetail)\//i.test(path)) return true;
+  /**
+   * 商店的详情地址（apps.microsoft.com/detail/xxx 这类）：`/detail/` 本来是正文形态，
+   * 但挂在 apps./play./store. 这类商店子域下时，它就是“下载页”。不单列这一条，
+   * 它会被正文守卫当成正文页，把整批门面簇的判定拦掉（实测红果那道题就是这样漏掉的）。
+   */
+  if (/^(apps|play|store|market)\./i.test(host) && /\/(detail|details)\//i.test(path)) return true;
+  const segments = path.split("/").filter((segment) => segment.length > 0);
+  // 站点根
+  if (segments.length === 0) return true;
+  /**
+   * 一级栏目（/news、/channel/1 之外的单段路径）：只有“很短的一段、且不是长编号/静态页”
+   * 才算门面页。/item/%E8%B5%B5… 这类词条地址段很长（编码后十几个字符），仍按内容页对待。
+   */
+  if (segments.length === 1 && segments[0].length < 8 && !/\d{4,}/.test(path) && !/\.(?:s?html?|php|jsp|aspx?)$/i.test(path)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * “实体主页簇”检测：条数够、检索词也命中了，但地址形态全是主体自己的门面页。
+ *
+ * 与退化簇的分工：退化簇是“一个检索词都没命中”（引擎把主体拆成了单字词条）；
+ * 这里是“词命中了，可命中的是主体自己的门面”——实测检索「红果短剧 赵丽颖 纠纷」
+ * 与「红果短剧 最热」，bing 回的十条几乎全是红果官网首页和各大应用商店详情页，
+ * 一条报道都没有。抓这些页只会读到“官方版下载”“官网首页”，两次抓取就烧完了抓取预算。
+ *
+ * 判据只看地址形态与词面命中，不认站点、不认题目：论“这批链接里还有没有正文页”，
+ * 有正文形态（年月日目录/长编号/article 段）就一律不判。
+ */
+export function isEntityHomeClusters(hits: readonly SearchHit[], query: string): boolean {
+  if (hits.length < 3) return false;
+  const tokens = queryTokens(query).filter((token) => /[\u4e00-\u9fa5]/.test(token) || /^[a-z]{3,}$/i.test(token));
+  if (tokens.length < 2) return false;
+  const text = hits.map((hit) => `${hit.title} ${hit.snippet ?? ""}`).join(" ").toLowerCase();
+  // 一个词都没命中：那是退化簇，交给另一条判据，别在这里重复报
+  if (tokens.filter((token) => text.includes(token.toLowerCase())).length === 0) return false;
+  const top = hits.slice(0, 5);
+  /**
+   * 只要还有一条“像正文页、又不是门面页”的链接，就不能说“整批都是门面”，
+   * 否则会把该抓的那篇也一起劝退。两个判据必须一起看：商店的 /detail/ 地址
+   * 同时长得像正文页和下载页，单看正文形态会把整批判定拦掉。
+   */
+  if (top.some((hit) => {
+    if (isFacadeUrl(hit.url)) return false;
+    try {
+      return ARTICLE_DETAIL.test(new URL(hit.url).pathname);
+    } catch {
+      return false;
+    }
+  })) return false;
+  const facade = top.filter((hit) => isFacadeUrl(hit.url)).length;
+  return facade >= Math.max(2, Math.ceil(top.length * 0.6));
+}
+
+/**
+ * 门面簇的换路建议：这次的重点是“换落点”，不是换同义词。
+ * 主体是产品/品牌时，搜索结果天然被官网与下载页占满，事件类正文只写在第三方报道里。
+ */
+export function entityHomeAdvice(hits: readonly SearchHit[], query: string): string {
+  const hosts = new Map<string, number>();
+  for (const hit of hits.slice(0, 5)) {
+    const host = hostOf(hit.url);
+    if (host === null || host.length === 0) continue;
+    hosts.set(host, (hosts.get(host) ?? 0) + 1);
+  }
+  const topHost = [...hosts.entries()].sort((left, right) => right[1] - left[1])[0]?.[0] ?? "";
+  /**
+   * 取词按“原检索式的词”来，不用 queryTokens：后者对中文只产二元切片，
+   * 拿来拼 site: 检索式会变成「红果 果短 短剧」——同一个词查三遍、还多两个噪声词。
+   * 这里按空白与标点切出整词，丢掉停用词，被更长的词包含的也丢掉。
+   */
+  const segWords = query
+    .split(/[\s,，、;；:：/|()+（）"'“”‘’《》【】[\]]+/)
+    .map((word) => word.trim())
+    .filter((word) => word.length >= 2 && word.length <= 12 && !STOPWORDS.has(word));
+  const words: string[] = [];
+  for (const word of segWords) {
+    if (words.includes(word)) continue;
+    if (words.some((chosen) => chosen.includes(word))) continue;
+    // 新的词把已选词包含住了：用它替换掉短的那个
+    for (let index = words.length - 1; index >= 0; index -= 1) {
+      if (word.includes(words[index])) words.splice(index, 1);
+    }
+    words.push(word);
+    if (words.length >= 3) break;
+  }
+  // 检索式是一整串没有空白的汉字（模型偶尔这么写）：退回二元切片，至少给出可用的关键词
+  if (words.length === 0) {
+    words.push(...queryTokens(query).filter((token) => /[\u4e00-\u9fa5]{2}/.test(token)).slice(0, 2));
+  }
+  const siteQuery = topHost.length > 0 ? `site:${topHost} ${words.join(" ")}`.trim() : "";
+  return [
+    `检索落点提示：这批结果里有 ${hits.slice(0, 5).filter((hit) => isFacadeUrl(hit.url)).length} 条是主体自己的门面页`
+      + "（站点首页 / 栏目首页 / 应用商店下载页），这类页面没有可当证据的正文——抓它只会读到“官方版下载”“官网首页”。",
+    "改法（换落点，不是换同义词）：",
+    "① 检索式加上“事件/动作”词，主体是产品/品牌时尤其要加：起诉、回应、声明、通报、进展、曝光、处罚；",
+    "② 用 site: 把范围收到会写正文的站点（新闻站、政府/学校官网、期刊、企业公告页）；",
+    ...(siteQuery.length > 0 ? [`   现成的一条：${siteQuery}`] : []),
+    "③ 确实只能在该站里找，就抓该站首页，从结果里的「栏目入口」进通知公告/新闻栏目，再按年份挑条目；",
+    "④ 单个主体查不到时，改查它的上级（公司全名、平台全名、节目全名）——报道里通常写的是全名。",
   ].join("\n");
 }
 
@@ -1241,6 +1414,12 @@ export const webSearchTool: ToolDefinition = {
     // usable=false 表示这次检索没换来任何可用结果（全被风控/0 命中），
     // 上层据此退还检索额度，并触发“换来源”的自检提示
     const usable = report.hits.length > 0 && okBackends > 0;
+    // 退化簇：条数够、但一条都没命中检索词（引擎把主体拆成了单字词条）。
+    // 上层据此退还额度、不登记候选，让模型换写法重搜，而不是去抓这些无关页面。
+    const offSubject = isDegenerateClusters(report.hits, query);
+    // 门面簇：词命中了，但落点全是首页/应用商店页。上层据此不登记候选、退还额度，
+    // 让模型换落点重搜，而不是逐条去抓“官方版下载”页。
+    const entityHome = !offSubject && isEntityHomeClusters(report.hits, query);
     // 全部通道都失败：上层可以据此提前切到“直接抓取/材料作答”，不再空耗检索额度
     const allBackendsFailed = report.backends.length > 0 && report.backends.every((backend) => !backend.ok);
 
@@ -1261,6 +1440,8 @@ export const webSearchTool: ToolDefinition = {
         okBackends,
         usable,
         allBackendsFailed,
+        offSubject,
+        entityHome,
       },
     };
   },

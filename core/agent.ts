@@ -17,12 +17,12 @@ import { dim, log, logTool, yellow } from "./log.ts";
 import { buildUserContent, stripImageMarkup } from "./attachment.ts";
 import { MAX_ANSWER_CHARS, isNonAnswer, isPlaceholderAnswer, isPlanSentence, normalizeGroupedAnswer, toTerseAnswer } from "./answer.ts";
 import { FINAL_ONLY_PROMPT, focusExcerpt, keywordsOf } from "./excerpt.ts";
-import { isEngineRedirectLink } from "../tools/web-fetch.ts";
+import { isEngineRedirectLink, isSearchUrl } from "../tools/web-fetch.ts";
 import { planSubjects, searchSubjectGap } from "./subjects.ts";
 import { chineseNameHints, gapHints, orgNamesFromQuestion } from "./gap.ts";
 import { rankSnippetFacts, renderSnippetFacts, snippetDateAnswer, snippetFactsOf } from "./snippet.ts";
 import type { SnippetFact } from "./snippet.ts";
-import { checkAnswerOrder, checkDateSubjectBinding, checkGrounding, checkNameGrounding, checkNumberQualifier, checkSubAnswerCount, checkSubjectGrounding, extractBoundDates, extractEvidenceAnswer, parallelAskCount, requiredSubAnswers, reviewAnswer } from "./verify.ts";
+import { checkAnswerOrder, checkDateSubjectBinding, checkGrounding, checkNameGrounding, checkNumberQualifier, checkSubAnswerCount, checkSubjectGrounding, extractBoundDates, extractEvidenceAnswer, nearNameDrift, parallelAskCount, requiredSubAnswers, reviewAnswer } from "./verify.ts";
 import type { EvidenceProfile } from "./verify.ts";
 import { hasToolCallMarkup, parseDsmlToolCalls, stripToolCallMarkup } from "./dsml.ts";
 import type { ChatOptions, LlmClient, LlmReply, LlmToolCall } from "./llm.ts";
@@ -135,6 +135,11 @@ const GATE_CLOSE_REMAIN_MS = 45_000;
 const MAX_SEARCH_ATTEMPTS = 12;
 /** 同一站点路径连续失败几次就熔断：换 ID、换 ?page=2、换 ?hl= 这类重试一律无效。 */
 const FETCH_FAIL_LIMIT = 3;
+/**
+ * 同一域名本轮累计没拿到正文几次，就认定“整个站点读不到”，与反爬壳页同一处置。
+ * 取 2 而不是 1：单次可能是超时抖动；两次说明是域名级的门（登录墙/匿名拒绝）。
+ */
+const FETCH_HOST_FAIL_LIMIT = 2;
 /** 模型返回空消息（网关偶发）时的重试上限：直接收口等于交白卷。 */
 const MAX_EMPTY_REPLIES = 2;
 /** 追加轮次总上限：DSML 抢救、空回复重试共用，防止把预算耗在无限续命上。 */
@@ -370,6 +375,10 @@ interface ToolExecution {
   readonly usable?: boolean;
   /** 检索是否“所有后端都失败”（用来切换成直接抓取模式）。 */
   readonly allBackendsFailed?: boolean;
+  /** 检索结果退化成一簇单字词条（一条都没命中检索词）：退回额度、不登记候选。 */
+  readonly offSubject?: boolean;
+  /** 检索落点全是门面页（首页/应用商店下载页）：退回额度、不登记候选，提示换落点。 */
+  readonly entityHome?: boolean;
   /** 抓到的页面里的图片地址：图表题要送去读一次。 */
   readonly chartImages?: readonly string[];
   /** 与 chartImages 一一对应的图片说明（alt/图注），用来判断哪张图更像题目要的。 */
@@ -451,8 +460,19 @@ export class MinimalAgent {
   private searchDisabled = false;
   /** 本次运行已抓过的 URL，避免对着登录墙反复重试。 */
   private readonly fetchedUrls = new Set<string>();
+  /** 本轮已经打开过的域名：候选排序时优先换到还没碰过的域名。 */
+  private readonly fetchedHosts = new Set<string>();
   /** 站点路径签名 → 连续失败次数：整类页面进不去时不再让模型换 id 重试。 */
   private readonly fetchFailSignatures = new Map<string, number>();
+  /**
+   * 域名 → 本轮“没拿到正文”的次数。
+   *
+   * 路径签名管的是“同一类地址进不去”，管不住“同一个站点的每个地址都进不去”：
+   * 实测抓百度百科回来 306 字壳（拒绝匿名访问），模型接着换词条、换路径，
+   * 一页正文没读到就交卷。域名级累计两次就与反爬壳页同一处置（进 deadHosts），
+   * 并把“别的域名下的候选”摆到它面前，逼它换来源而不是换路径。
+   */
+  private readonly fetchHostFails = new Map<string, number>();
   /**
    * 抓取失败/被拦截的次数。
    *
@@ -721,7 +741,9 @@ export class MinimalAgent {
     this.toolsDisabled = false;
     this.searchDisabled = false;
     this.fetchedUrls.clear();
+    this.fetchedHosts.clear();
     this.fetchFailSignatures.clear();
+    this.fetchHostFails.clear();
     this.fetchFailed = 0;
     this.fetchBlocked = 0;
     this.visionUrls.clear();
@@ -1990,6 +2012,26 @@ export class MinimalAgent {
       const url = String(args.url ?? "").trim();
       const key = canonicalUrlKey(url);
       if (key.length > 0) {
+        /**
+         * 搜索引擎/站内检索的结果页：抓它只能拿回别人页面的标题和摘要，既不算读过正文，
+         * 也不能当答案出处（账本里记 index）。实测过一整轮把 bing/sogou/so.com/duckduckgo/baidu
+         * 五个结果页各抓一遍、一次正文都没打开，最后只能交“无法确认”。
+         * 这里直接顶回去，并把已经检索到的候选链接摆出来。
+         */
+        if (key.length > 0 && isSearchUrl(url)) {
+          const list = this.candidateList(4);
+          const text = [
+            "这是搜索引擎/站内检索的结果页，不是正文页：抓它只能拿到别人的标题和摘要，不算读过，也不能当答案出处。",
+            list.length > 0
+              ? ["还没打开过的候选链接（正文页优先）：", list, "用 web_fetch 打开其中一条，读原文再作答。"].join("\n")
+              : "改用检索结果里的具体条目地址；候选都没有，就写“无法确认”。",
+            "别把预算压在阅读器代理上：本机到 r.jina.ai 的连通性实测并不稳定。",
+          ].join("\n");
+          notes.push("抓搜索结果页被拦截");
+          this.fetchBlocked += 1;
+          this.trace?.tool(call.name, args, text);
+          return { id: call.id, name: call.name, text, citations: [] };
+        }
         // 主页地址里的账号 ID 被截断：模型常把检索结果里显示的“MS4wLjABAAAA…”复制成半截拼一个地址，
         // 平台根本不认这种 ID，抓下去只会拿到空壳，把预算白烧一次。
         const idMatch = /(?:share\/user\/|\/user\/)([A-Za-z0-9_-]{4,})(?:[/?#]|$)/.exec(url);
@@ -2006,11 +2048,11 @@ export class MinimalAgent {
           this.fetchBlocked += 1;
           // 拦下来不能只说“换一条”：模型手上没有“哪条还没抓过”的信息时，
           // 只会再发一次同款链接（实测连拦 5 次、一个正文页都没打开就交卷了）。
-          const fresh = this.candidateUrls.filter((item) => !this.fetchedUrls.has(canonicalUrlKey(item)));
+          const list = this.candidateList(3);
           const text = [
             "这个链接本次已经抓取过（内容已在上文），不要重复抓取。",
-            fresh.length > 0
-              ? ["还没打开过的候选链接：", ...fresh.slice(0, 3).map((item, index) => `  ${index + 1}. ${item}`), "请用 web_fetch 打开其中一条，依据原文作答。"].join("\n")
+            list.length > 0
+              ? ["还没打开过的候选链接（正文页优先）：", list, "请用 web_fetch 打开其中一条，依据原文作答。"].join("\n")
               : "请换一条候选链接，或直接基于已有材料作答。",
           ].join("\n");
           notes.push("重复抓取被拦截");
@@ -2031,7 +2073,30 @@ export class MinimalAgent {
           this.trace?.tool(call.name, args, text);
           return { id: call.id, name: call.name, text, citations: [] };
         }
+        /**
+         * 域名级熔断：这个站点本轮已经两次没拿到正文，说明是域名级的门
+         * （登录墙、拒匿名、稳定超时），换词条、换路径、换编号都救不回来。
+         * 只在“别的域名下确实还有没打开过的候选”时才拦——否则拦了等于把唯一来源也掐掉。
+         */
+        const fetchHost = hostOfUrl(url);
+        const hostFails = this.fetchHostFails.get(fetchHost) ?? 0;
+        if (hostFails >= FETCH_HOST_FAIL_LIMIT && fetchHost.length > 0) {
+          const others = this.otherHostCandidates(url, 4);
+          if (others.length > 0) {
+            const text = [
+              `这个域名（${fetchHost}）本轮已经 ${hostFails} 次没抓到正文：换词条、换路径、换编号都是同一个门（登录墙/拒匿名/稳定超时）。`,
+              "别在这个域名下继续试，改抓下面这些别的域名下的候选（按正文形态排过序）：",
+              ...others.map((item, index) => `  ${index + 1}. ${item}`),
+              "打开其中一条读原文；这些站点一般是能直连的正文页。实在没有可用来源，就写“无法确认”。",
+            ].join("\n");
+            notes.push(`同域名连续失败已改换来源（${fetchHost}）`);
+            this.fetchBlocked += 1;
+            this.trace?.tool(call.name, args, text);
+            return { id: call.id, name: call.name, text, citations: [] };
+          }
+        }
         this.fetchedUrls.add(key);
+        if (fetchHost.length > 0) this.fetchedHosts.add(fetchHost);
         // 平台主页（/user/、share/user 这类地址）真的打开了：路线提示就不必再发
         if (PROFILE_URL.test(url)) this.profileFetched = true;
       }
@@ -2098,6 +2163,20 @@ export class MinimalAgent {
         const text = "检索式为空，请给出具体关键词。";
         this.trace?.tool(call.name, args, text);
         return { id: call.id, name: call.name, text, citations: [] };
+      }
+      // 专名近形漂移（「机械入宋」被写成「持械入宋」）：只差一个字，后面每一步都在查别的东西。
+      // 放在最前面判：这是“查错了对象”的错误，比重复检索、额度这类效率问题严重，
+      // 不能被后面那几条效率门禁先拦掉、结果漂移的检索式一直没被指出来。
+      const drift = nearNameDrift(this.question, query);
+      if (drift !== null) {
+        return gate(
+          [
+            `检索式里出现了「${drift.wrote}」，它和题面里的「${drift.meant}」只差一个字、其余同序——多半是把专名写串了。`,
+            "专名一写串，后面检索、抓取、核出处全都落在另一个东西上，最后只能交“无法确认”。",
+            `请照题面原样写「${drift.meant}」再搜；如果你怀疑题面本身是笔误，就把两种写法一起放进检索式（「${drift.meant}」和「${drift.wrote}」都写上），那样也算你查过。`,
+          ].join("\n"),
+          "专名疑似写串，已拦下这次检索",
+        );
       }
       if (this.searchSeen.has(key)) {
         return gate(
@@ -2252,6 +2331,9 @@ export class MinimalAgent {
       )
       : "";
     // 抓错对象：题目点名的人/账号没出现在这一页里，这页的字段就不能当答案
+    const failSourceNote = call.name === "web_fetch" && meta.ok === false
+      ? this.fetchFailNote(String(args.url ?? ""))
+      : "";
     const subjectMismatchNote = call.name === "web_fetch" && meta.ok === true
       ? this.subjectMismatchNote(outcome.text)
       : "";
@@ -2272,7 +2354,12 @@ export class MinimalAgent {
     const profileNote = call.name === "web_search" && meta.usable !== false
       ? this.profileRouteNote()
       : "";
-    const extraNotes = [shellNote, shellHostNote, subjectMismatchNote, columnNote, yearNote, offSubjectNote, profileNote]
+    // 检索结果页：条目可以当入口，页面上的标题和摘要不能当答案出处
+    const indexNote = call.name === "web_fetch" && meta.ok === true && meta.indexOnly === true
+      ? "这页是检索/索引结果页（地址里带 /search 或 q= 参数），上面的标题和摘要都是别人页面的引文，不能当答案出处："
+        + "要核对原文就打开其中一条条目，或者换成那条详情的地址再抓；直接在这页上摘一句话写进答案，会被判成无出处。"
+      : "";
+    const extraNotes = [failSourceNote, shellNote, shellHostNote, subjectMismatchNote, columnNote, yearNote, indexNote, offSubjectNote, profileNote]
       .filter((item) => item.length > 0);
 
     // 记账：工具返回什么就记什么，落笔后靠它核对“这一行有没有出处”
@@ -2287,6 +2374,12 @@ export class MinimalAgent {
           ? "table"
           // 读图工具的返回是“图上的读数”，记成 vision：它是一级证据，但不是网页正文
           : meta.kind === "vision" ? "vision"
+          /**
+           * 检索/索引结果页：搜索引擎自己的 /search?q= 抓回来也有两三千字，但那是别人页面的
+           * 标题和摘要。记成 index，核出处时一律跳过——否则“摘要不算出处”换个域名就绕过去了。
+           * 站内栏目列表页不算（那是题目真的要数的清单），只有搜索式地址才进这一类。
+           */
+          : meta.ok === true && meta.indexOnly === true ? "index"
           // 抓取失败/被拦的提示语不是证据：它只说“没拿到”，不说“页面上有什么”
           : meta.ok === false ? "notice" : "page",
     });
@@ -2313,14 +2406,55 @@ export class MinimalAgent {
     if (call.name === "web_search") {
       this.searchBlockStreak = meta.allBackendsFailed === true ? this.searchBlockStreak + 1 : 0;
     }
+    /**
+     * 退化簇（条数够、但一条都没命中检索词）：这不是“检索到了”，而是引擎把主体
+     * 拆成了单字词条。额度退还，让模型换个写法重搜——否则它会把这十条无关链接当线索，
+     * 一条条抓下去（实测两次抓取全撞在汉字/姓氏页上，一次正文都没读到）。
+     */
+    const offSubjectResults = call.name === "web_search" && meta.offSubject === true;
+    if (offSubjectResults) {
+      this.searchCount = Math.max(0, this.searchCount - 1);
+      notes.push("检索结果退化成一簇单字词条，已退还检索次数");
+    }
+    /**
+     * 门面簇（词命中了，但落点全是首页/应用商店下载页）：这批链接没有正文，
+     * 所以不登记候选——否则模型会顺着“官方版下载”“官网首页”一条条点下去。
+     * 但**不退检索额度**：这与退化簇不同。退化簇是零信息（引擎拆成了单字词条），
+     * 门面簇是有信息的（它告诉你“这个主体是产品/品牌，第三方正文不在这一层”）。
+     * 实测退还额度会让模型一路换词重搜，撞到检索尝试上限被迫关门，
+     * 剩下的时间只够抓一页——反而把“换落点”这一步挤掉了。
+     */
+    const entityHomeResults = call.name === "web_search" && meta.entityHome === true;
+    /**
+     * 页面导航里的栏目入口登记成候选：首页/导航页抓下来后，真实存在的栏目链接
+     * 就进了候选池。以前只把它们渲染成一行文字（还是相对路径），模型要么自己拼
+     * /news/、/tzgg/ 去撞 404，要么干脆回到检索。
+     */
+    if (call.name === "web_fetch" && meta.ok === true && Array.isArray(meta.nav)) {
+      this.rememberNavLinks(meta.nav as unknown[]);
+    }
     // 抓取失败的按签名累计：同一类页面（/user/、/@频道/videos）再换 id 也进不去
     if (call.name === "web_fetch") {
       const signature = fetchSignature(String(args.url ?? ""));
+      const failedUrl = String(args.url ?? "");
       if (meta.ok === true) {
         this.fetchFailSignatures.delete(signature);
       } else {
         this.fetchFailSignatures.set(signature, (this.fetchFailSignatures.get(signature) ?? 0) + 1);
         this.fetchFailed += 1;
+        /**
+         * 域名级累计：同一站点两次没拿到正文，就与反爬壳页同一处置（进 deadHosts）。
+         * 登录墙那条路（LOGIN_WALL_OUTCOME）已经在 invoke 里认定过一次，
+         * 这里补的是“没报登录墙、但确实只回空壳/超时”的那一半。
+         */
+        const failedHost = hostOfUrl(failedUrl);
+        if (failedHost.length > 0 && !this.deadHosts.has(failedHost)) {
+          const count = (this.fetchHostFails.get(failedHost) ?? 0) + 1;
+          this.fetchHostFails.set(failedHost, count);
+          if (count >= FETCH_HOST_FAIL_LIMIT) {
+            this.deadHosts.set(failedHost, `该域名本轮已 ${count} 次没抓到正文（换路径、换编号结果一样）`);
+          }
+        }
       }
     }
     const chartImages = Array.isArray(meta.chartImages)
@@ -2342,6 +2476,8 @@ export class MinimalAgent {
       chars: Number(meta.chars ?? 0),
       usable,
       allBackendsFailed: meta.allBackendsFailed === true,
+      offSubject: offSubjectResults,
+      entityHome: entityHomeResults,
       chartImages,
       chartImageAlts,
       contentImages,
@@ -2355,6 +2491,10 @@ export class MinimalAgent {
    */
   private rememberCandidates(execution: ToolExecution): void {
     if (execution.name !== "web_search" || execution.usable === false) return;
+    // 退化簇里的链接全与题目无关（引擎拆成单字词条了）：登记进来只会被逐条抓空
+    if (execution.offSubject === true) return;
+    // 门面簇（首页/应用商店下载页）同样没有正文：登记它们等于把抓取预算排到空页面队列里
+    if (execution.entityHome === true) return;
     let added = 0;
     for (const citation of execution.citations) {
       const key = citation.url.replace(/#.*$/, "").replace(/\/+$/, "");
@@ -2374,6 +2514,30 @@ export class MinimalAgent {
     }
     // 连续几次检索拿回同一批链接，说明问题不在检索词上，而在“没打开过候选页”
     this.fruitlessSearches = added === 0 ? this.fruitlessSearches + 1 : 0;
+  }
+
+  /**
+   * 把页面导航里的栏目入口登记成候选链接。
+   *
+   * 抓下来的首页/导航页里，真正能往下走的入口是「通知公告」「学术交流」「新闻」这些栏目链接。
+   * 以前它们只以一行相对路径的形式出现在工具结果里，模型要么自己拼绝对地址去撞 404，
+   * 要么干脆回去换检索词——而“栏目 → 尾页 → 往前翻”才是找旧通知的唯一可行路线。
+   * 这里只登记链接与锚文本，不判断哪条是答案；排序仍走 rankedCandidates。
+   */
+  private rememberNavLinks(raw: readonly unknown[]): void {
+    for (const item of raw) {
+      if (this.candidateUrls.length >= 24) break;
+      if (typeof item !== "object" || item === null) continue;
+      const record = item as { t?: unknown; u?: unknown };
+      const url = typeof record.u === "string" ? record.u.replace(/#.*$/, "") : "";
+      const title = typeof record.t === "string" ? record.t : "";
+      if (!/^https?:/i.test(url) || url.length < 12) continue;
+      const key = url.replace(/\/+$/, "");
+      if (this.candidateUrls.includes(key)) continue;
+      this.candidateUrls.push(key);
+      // 锚文本当作这页的“标题摘要”：候选跑偏判断与排序都会用到
+      this.candidateText.set(key, title);
+    }
   }
 
   /**
@@ -2505,11 +2669,76 @@ export class MinimalAgent {
   }
 
 
-  /** 还没抓过的候选链接，按检索结果顺序给前几条。 */
+  /** 还没抓过的候选链接，按“来源形态”排序后给前几条。 */
   private candidateList(limit: number): string {
+    return this.rankedCandidates(limit)
+      .map((url, index) => `  ${index + 1}. ${url}`)
+      .join("\n");
+  }
+
+  /**
+   * 候选链接的排序：正文页优先，词条/问答页降权，已抓失败过的域名垫底。
+   *
+   * 以前一律按“检索结果出现的先后”给前 4 条。实测同一轮里，检索结果头部是
+   * 百科词条（回 306 字壳）和问答聚合页，真正的新闻详情页排在后面，
+   * 模型按顺序一条条撞壳站，20 次工具调用也没读到一篇正文。
+   * 排序只用地址形状与本轮抓取状态，不看站点内容、不看题目。
+   */
+  private rankedCandidates(limit: number): string[] {
     const fresh = this.candidateUrls.filter((url) => !this.fetchedUrls.has(canonicalUrlKey(url)));
-    const list = (fresh.length > 0 ? fresh : this.candidateUrls).slice(0, limit);
-    return list.map((url, index) => `  ${index + 1}. ${url}`).join("\n");
+    const pool = fresh.length > 0 ? fresh : this.candidateUrls;
+    const failedHosts = new Set<string>([...this.deadHosts.keys(), ...this.fetchHostFails.keys()]);
+    return pool
+      .map((url, index) => ({
+        url,
+        index,
+        score: sourceRank(url, { failedHosts, fetchedHosts: this.fetchedHosts }),
+      }))
+      .sort((left, right) => right.score - left.score || left.index - right.index)
+      .slice(0, limit)
+      .map((item) => item.url);
+  }
+
+  /**
+   * 别的域名下还没打开过的候选：这一页读不到时，用来“换来源而不是换路径”。
+   *
+   * 只做过滤与排序，不判断哪条是答案——取舍仍交给模型。
+   */
+  private otherHostCandidates(url: string, limit: number): string[] {
+    const host = hostOfUrl(url);
+    const failedHosts = new Set<string>([...this.deadHosts.keys(), ...this.fetchHostFails.keys()]);
+    const pool = this.candidateUrls.filter((item) => {
+      if (this.fetchedUrls.has(canonicalUrlKey(item))) return false;
+      const itemHost = hostOfUrl(item);
+      return itemHost.length > 0 && itemHost !== host;
+    });
+    return pool
+      .map((item, index) => ({
+        url: item,
+        index,
+        score: sourceRank(item, { failedHosts, fetchedHosts: this.fetchedHosts }),
+      }))
+      .sort((left, right) => right.score - left.score || left.index - right.index)
+      .slice(0, limit)
+      .map((item) => item.url);
+  }
+
+  /**
+   * 抓取失败时的“换来源”提示。
+   *
+   * 只报“没拿到正文”是不够的：模型会把这个域名下的其它路径再试一遍。
+   * 所以除了说明这是域名级的门，还要把别的域名下能读的候选直接摆出来。
+   */
+  private fetchFailNote(url: string): string {
+    const host = hostOfUrl(url);
+    const others = this.otherHostCandidates(url, 4);
+    return [
+      `换来源提示: ${host.length > 0 ? host : "这个站点"} 这一页没拿到正文（登录墙、拒绝匿名访问、稳定超时都会有这个结果）。`,
+      "同一域名换词条、换路径、换编号，多半还是同一份壳：先别在这个域名上继续花次数。",
+      others.length > 0
+        ? ["改抓下面这些「别的域名」还没打开过的候选（按正文形态排过序）：", ...others.map((item, index) => `  ${index + 1}. ${item}`), "打开其中一条读原文；新闻、公告、政府/学校官网这类正文页一般是能直连的。"].join("\n")
+        : "回到检索结果里挑另一个域名下的详情页（新闻、公告、官网优先），不要在同一站点里换编号。",
+    ].join("\n");
   }
 
   /**
@@ -2581,13 +2810,14 @@ export class MinimalAgent {
    */
   private shellPageNote(url: string, chars: number, items: number): string {
     if (chars >= 600 || items >= 5) return "";
-    const fresh = this.candidateUrls
-      .filter((item) => !this.fetchedUrls.has(canonicalUrlKey(item)))
-      .map((item) => ({ url: item, score: detailPathScore(item) }))
-      .filter((item) => item.score > 0 && canonicalUrlKey(item.url) !== canonicalUrlKey(url))
-      .sort((left, right) => right.score - left.score)
-      .slice(0, 4)
-      .map((item) => `  ${item.url}`);
+    // 优先给“别的域名”的候选：这一页是壳，同域名的其它页多半也是壳
+    const otherHosts = this.otherHostCandidates(url, 4);
+    const sameHost = otherHosts.length === 0
+      ? this.rankedCandidates(8)
+        .filter((item) => canonicalUrlKey(item) !== canonicalUrlKey(url))
+        .slice(0, 4)
+      : otherHosts;
+    const fresh = sameHost.map((item) => `  ${item}`);
     return [
       `空壳页提示: 这一页只抽到 ${chars} 字正文、${items} 条列表条目——它是 JS 渲染壳/登录墙/栏目说明页，不是能当证据的正文页。`,
       "不要在这一页的 list2/list3/?page= 分页上继续翻（那几页通常是同一套壳，换编号也读不到条目）。",
@@ -2689,10 +2919,14 @@ export class MinimalAgent {
           notes.push(`反爬域名 ${host} 放行一次（改走渲染/代理通道）`);
           log(dim(`  web_fetch 解除拉黑试探 · ${host}`));
         } else {
+          // 拦下之后必须给出“改抓哪一条”：只说“换来源”，模型下一轮还是在同一站点换编号
+          const others = this.otherHostCandidates(rawUrl, 4);
           const text = [
             `已跳过这一页：${dead}。`,
             "这个域名最近几次都回同一份反爬壳/验证页：换 id、换路径、换 UA 也读不到内容。",
-            "改走镜像：把原标题整串加引号再检索一次，取另一个域名下、正文里出现原标题那几个专有词的那一页；或者换同主题的其它来源，不要在这个域名下继续试。",
+            others.length > 0
+              ? ["改抓下面这些别的域名下还没打开过的候选（按正文形态排过序）：", ...others.map((item, index) => `  ${index + 1}. ${item}`), "打开其中一条核对原文；不要在这个域名下继续试。"].join("\n")
+              : "改走镜像：把原标题整串加引号再检索一次，取另一个域名下、正文里出现原标题那几个专有词的那一页；或者换同主题的其它来源，不要在这个域名下继续试。",
           ].join("\n");
           notes.push(`web_fetch 跳过反爬域名 ${host}`);
           this.trace?.tool(tool.name, args, text);
@@ -2858,6 +3092,47 @@ function detailPathScore(raw: string): number {
   // 栏目页/分页/首页：模型最容易在这里顺着 list2、list3 一路翻空壳
   if (/\/list\d*(?:\.[a-z]+)?$/i.test(path)) score -= 3;
   if (/\/(?:index|default)(?:\.[a-z]+)?$/i.test(path)) score -= 3;
+  return score;
+}
+
+/**
+ * 候选链接的“来源形态”分：越高越该先打开。
+ *
+ * 只用地址形状 + 本轮抓取状态，不看站点内容、不看题目：
+ * ① 单篇正文的形态（年月日目录、长数字 ID、article/news/detail 段、.html 结尾）加分；
+ * ② 词条/百科/问答/聚合入口减分——这类页面主体是别人写的摘要，正文薄、时效差；
+ * ③ 站点首页/栏目根减分；
+ * ④ 本轮已经抓失败过的域名大幅垫底，已打开过但没失败的轻微垫底（鼓励换域名）。
+ * 依据是实测结果，不是任何一道题的专属规则。
+ */
+export function sourceRank(
+  raw: string,
+  seen: { failedHosts: ReadonlySet<string>; fetchedHosts: ReadonlySet<string> },
+): number {
+  const text = String(raw ?? "").trim();
+  const host = hostOfUrl(text);
+  let score = detailPathScore(text);
+  let path: string;
+  try {
+    path = new URL(text).pathname;
+  } catch {
+    return score;
+  }
+  // 段内带长编号（/newsDetail_forward_30123456 这类）同样是“某一篇”，不是栏目根
+  if (/\d{5,}/.test(path)) score += 1;
+  // 词条/词库/问答/聚合入口：页面写的是“关于这个词的摘要”，不是一篇报道
+  if (/(?:\/item\/|\/wiki\/|\/lemma\/|\/baike\/|\/question\/|\/answer\/|\/zhidao\/|\/wenda\/|\/tag\/)/i.test(path)) {
+    score -= 3;
+  }
+  /**
+   * 站点首页/栏目根才算“不是正文页”：只按路径深度扣分会误伤
+   * 单段式文章地址（/newsDetail_forward_30123456），所以除了深度还要看
+   * 有没有长编号、有没有 .html 结尾这些“这是一篇”的痕迹。
+   */
+  const depth = path.split("/").filter((segment) => segment.length > 0).length;
+  if (depth <= 1 && !/\d{4,}/.test(path) && !/[a-z0-9_-]\.(?:html?|shtml)$/i.test(path)) score -= 2;
+  if (host.length > 0 && seen.failedHosts.has(host)) score -= 8;
+  else if (host.length > 0 && seen.fetchedHosts.has(host)) score -= 1;
   return score;
 }
 

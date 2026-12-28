@@ -18,6 +18,8 @@ import * as path from "node:path";
 
 const SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v2/scrape";
 const SEARCH_ENDPOINT = "https://api.firecrawl.dev/v2/search";
+/** 额度查询：不扣 credits，用来在降级前确认“key 还认、额度还有”。 */
+const CREDIT_ENDPOINT = "https://api.firecrawl.dev/v2/team/credit-usage";
 
 /** 额度用尽/限流后的冷却时间（毫秒），冷却期内不再发请求。 */
 const DEFAULT_COOLDOWN_MS = 30 * 60_000;
@@ -66,6 +68,15 @@ interface FirecrawlState {
   blockedUntil: number;
   /** 带 key 的额度耗尽后，降级到无 key 免费层的截止时间戳；0 表示不降级。 */
   anonUntil: number;
+  /**
+   * “带 key 被服务端明确拒绝”（401/402/403）的冷却截止时间戳。
+   *
+   * 只有在这段时间里才真的不带 Authorization 走匿名层。以前用 anonUntil 充当这个角色，
+   * 但它 TTL 两小时、每次失败还会续期，关键是**不再验证 key 是否已恢复**：
+   * 实测 key 明明有效（直接打 API 返回 200），进程却因为一份残留的 anonUntil 连续几小时
+   * 带着空 auth 去撞匿名层的 429，日志上还写着“无 key 免费层”，把问题指向了完全错误的方向。
+   */
+  authDeadUntil: number;
   cache: Record<string, CacheEntry>;
 }
 
@@ -80,7 +91,7 @@ function today(): string {
 }
 
 function emptyState(): FirecrawlState {
-  return { date: today(), dayCalls: 0, blockedUntil: 0, anonUntil: 0, cache: {} };
+  return { date: today(), dayCalls: 0, blockedUntil: 0, anonUntil: 0, authDeadUntil: 0, cache: {} };
 }
 
 function loadState(): FirecrawlState {
@@ -93,6 +104,9 @@ function loadState(): FirecrawlState {
       dayCalls: typeof parsed.dayCalls === "number" ? parsed.dayCalls : 0,
       blockedUntil: typeof parsed.blockedUntil === "number" ? parsed.blockedUntil : 0,
       anonUntil: typeof parsed.anonUntil === "number" ? parsed.anonUntil : 0,
+      // 老状态文件里没有这个字段：按 0 处理，等于“立刻用回带 key 的通道”，
+      // 残留的 anonUntil 不再单独决定是否降级（见 authDeadUntil 的注释）
+      authDeadUntil: typeof parsed.authDeadUntil === "number" ? parsed.authDeadUntil : 0,
       cache: parsed.cache !== undefined && parsed.cache !== null && typeof parsed.cache === "object"
         ? parsed.cache as Record<string, CacheEntry>
         : {},
@@ -230,18 +244,30 @@ function keylessFallbackEnabled(): boolean {
 /** 现在是不是在走无 key 免费层。 */
 function isAnonymousMode(): boolean {
   const current = loadState();
-  return current.anonUntil > Date.now() && keylessFallbackEnabled();
+  return current.authDeadUntil > Date.now() && keylessFallbackEnabled();
 }
 
-/** 带 key 的额度用尽：切到无 key 免费层，而不是把整条通道停摆。 */
+/** 带 key 的通道被服务端明确拒绝：短冷却后自动再用回 key，而不是长期不带 auth。 */
 function switchToAnonymous(reason: string): void {
   const current = loadState();
-  const ttlMinutes = Math.max(intEnv("FIRECRAWL_ANON_TTL_MIN", 120), 10);
-  current.anonUntil = Date.now() + ttlMinutes * 60_000;
+  const ttlMinutes = Math.max(intEnv("FIRECRAWL_AUTH_DEAD_MIN", 30), 5);
+  current.authDeadUntil = Date.now() + ttlMinutes * 60_000;
+  // 老的 anonUntil 只留作观测，不再参与判定
+  current.anonUntil = current.authDeadUntil;
   // 降级后原熔断就没必要留着了，否则 guard 会继续挡住请求
   current.blockedUntil = 0;
   saveState();
-  console.warn(`[firecrawl] 带 key 通道不可用（${reason}），已切到无 key 免费层，约 ${ttlMinutes} 分钟后复查`);
+  console.warn(`[firecrawl] 带 key 通道被拒（${reason}），${ttlMinutes} 分钟内改走无 key 免费层，之后自动重试带 key`);
+}
+
+/** 带 key 的请求成功了：把“被拒”状态清掉，后面的请求立刻恢复用 key。 */
+function clearAuthDead(): void {
+  const current = loadState();
+  if (current.authDeadUntil === 0) return;
+  current.authDeadUntil = 0;
+  current.anonUntil = 0;
+  saveState();
+  console.warn("[firecrawl] 带 key 通道已恢复，后续请求重新使用 API key");
 }
 
 /** 这次请求该用哪个 Authorization：匿名模式返回 null。 */
@@ -286,21 +312,78 @@ function isFatalStatus(status: number): boolean {
 }
 
 /**
+ * 致命状态之后该做什么：这是一条**纯决策函数**，探针可以直接覆盖整个取值矩阵。
+ *
+ * 取值：
+ *   - "anonymous"：判定 key 真的不能用了（401/402/403 且额度也查不出来/已为 0），降级到无 key 免费层；
+ *   - "coolDown"：只是这一次请求的问题（429，或 key 仍然有效），短冷却后继续用 key；
+ *   - "trip"：整条通道都不行了（已经身处匿名层还失败，或配额接口也说没额度），熔断。
+ *
+ * 为什么要单独抽出来：降级是最贵的动作。实测一次来源不明的 403 就把 keyed 通道降级 30 分钟，
+ * 之后每次都打匿名层 → 429 → 再熔断 30 分钟，而同一时刻额度接口 200、剩余 1194 credits。
+ * 一场 20 题只剩一次提交，不能凭单次失败就断定凭证失效。
+ */
+export function demotionFor(
+  status: number,
+  anonymous: boolean,
+  keylessAllowed: boolean,
+  health: { readonly ok: boolean; readonly credits: number } | null,
+): "anonymous" | "coolDown" | "trip" {
+  // 限流：歇一小会儿就够，从来不该动 key
+  if (status === 429) return anonymous ? "trip" : "coolDown";
+  // 已经在匿名层还失败：免费层也走不通，只能熔断
+  if (anonymous) return "trip";
+  // 关掉了无 key 回退：没有降级这条路，只能短冷却等对端恢复
+  if (!keylessAllowed) return "coolDown";
+  // 凭证验不出来（网络问题）：不据此降级，先短冷却，下一题还能用 key
+  if (health === null) return "coolDown";
+  // key 还认、额度还有：这次失败是单次请求的问题，别升级成“凭证失效”
+  if (health.ok && health.credits > 0) return "coolDown";
+  return "anonymous";
+}
+
+/**
+ * 降级前验一次凭证：调免费额度接口（不扣 credits）。
+ * 返回 null 表示这次验不出来（网络问题），调用方不得据此降级。
+ */
+async function credentialHealth(): Promise<{ ok: boolean; credits: number } | null> {
+  const apiKey = firecrawlKey();
+  if (apiKey === null) return { ok: false, credits: 0 };
+  try {
+    const response = await fetch(CREDIT_ENDPOINT, {
+      headers: { "Authorization": `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!response.ok) return { ok: false, credits: 0 };
+    const payload = (await response.json().catch(() => null)) as { data?: { remainingCredits?: number } } | null;
+    return { ok: true, credits: Number(payload?.data?.remainingCredits ?? 0) };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 致命状态的处理：
- *   - 402/401/403（额度耗尽、key 失效）→ 降级到无 key 免费层，不整条停摆；
+ *   - 402/401/403（额度耗尽、key 失效）→ 先验凭证：真失效才降级到无 key 免费层；
  *   - 429（限流）→ 只做短冷却，等速率窗口过去；
  *   - 已经身在匿名模式还失败 → 说明免费层也不可用，只能熔断。
  */
-function handleFatal(status: number, reason: string): void {
-  if (status !== 429 && !isAnonymousMode() && keylessFallbackEnabled()) {
+async function handleFatal(status: number, reason: string): Promise<void> {
+  // 先把真实状态码打出来：以前只知道“熔断/降级”，却看不出到底是 401/402/403/429，
+  // 排查时只能靠猜（实测 key 有效、额度也有，却被一份降级结论架空了几个小时）。
+  console.warn(`[firecrawl] 致命状态 HTTP ${status}：${reason.replace(/\s+/g, " ").slice(0, 160)}`);
+  const anonymous = isAnonymousMode();
+  const health = status === 429 || anonymous ? null : await credentialHealth();
+  const action = demotionFor(status, anonymous, keylessFallbackEnabled(), health);
+  if (action === "anonymous") {
     switchToAnonymous(`${status === 402 ? "额度耗尽" : `HTTP ${status}`}：${reason.replace(/\s+/g, " ").slice(0, 120)}`);
     return;
   }
-  if (status === 429 && !isAnonymousMode()) {
-    tripRateLimited(reason);
-    return;
+  if (health !== null) {
+    console.warn(`[firecrawl] 凭证仍有效（剩余 ${health.credits} credits），按单次请求失败处理，不降级、不动 key`);
   }
-  trip(reason);
+  if (action === "coolDown") tripRateLimited(reason);
+  else trip(reason);
 }
 
 // ------------------------------------------------------------------ 缓存
@@ -457,7 +540,7 @@ export async function firecrawlScrape(
          * 429 先退回重试，重试仍被限才短冷却。
          * 过去只要见到 429 就当场熔断 30 分钟，等于把“一次磕碰”升级成“半场休息”。
          */
-        if (isFatalStatus(response.status) && !willRetry) handleFatal(response.status, reason);
+        if (isFatalStatus(response.status) && !willRetry) await handleFatal(response.status, reason);
         last = { ok: false, markdown: "", title: "", publishedAt: null, error: reason.length > 0 ? reason : "Firecrawl 返回空正文" };
         // 5xx/408 是对端临时不可用，429 是速率窗口没过去，都等一会儿再试；其余 4xx 重试也是白搭
         if (willRetry) {
@@ -477,6 +560,8 @@ export async function firecrawlScrape(
       }
 
       const keep = Math.max(MAX_CACHED_CHARS, Math.trunc(options.maxChars ?? MAX_CACHED_CHARS));
+      // 这一路是用 key 打通的（没在降级期）：把“被拒”状态立刻清掉，别让旧结论继续架空 key
+      if (!isAnonymousMode()) clearAuthDead();
       const result: ScrapeResult = {
         ok: true,
         markdown: markdown.slice(0, keep),
@@ -613,7 +698,7 @@ export async function firecrawlSearch(
 
     if (!response.ok || payload === null) {
       counters.failures += 1;
-      if (isFatalStatus(response.status)) handleFatal(response.status, `HTTP ${response.status}`);
+      if (isFatalStatus(response.status)) await handleFatal(response.status, `HTTP ${response.status}`);
       return { ok: false, hits: [], error: `HTTP ${response.status}` };
     }
 
@@ -636,6 +721,8 @@ export async function firecrawlSearch(
       if (hits.length >= limit) break;
     }
     if (hits.length > 0) cacheSet(key, hits);
+    // 搜索这条路用 key 打通了：同样立刻清掉“被拒”状态
+    if (!isAnonymousMode()) clearAuthDead();
     return { ok: true, hits };
   } catch (error) {
     counters.failures += 1;

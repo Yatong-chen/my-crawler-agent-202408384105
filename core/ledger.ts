@@ -12,7 +12,18 @@ export interface LedgerEntry {
   readonly title: string;
   /** 工具返回的原文（截断到合理长度）。绑定核对就是在这段文字里找答案的键。 */
   readonly text: string;
-  readonly kind: "search" | "page" | "table" | "vision" | "notice";
+  readonly kind: "search" | "page" | "table" | "vision" | "notice" | "index";
+}
+
+/**
+ * 不是“一级正文”的条目：检索摘要、检索/索引结果页、抓取失败提示。
+ *
+ * 为什么把索引页单列：搜索引擎结果页（bing/baidu 的 /search?q=）抓回来有两三千字，
+ * 长度判据拦不住它，可它上面全是别人页面的标题和摘要。它一进账本，
+ * 摘要里的数字、日期就能给答案当“出处”——那正好是“摘要不算出处”被换个域名绕过去。
+ */
+function isNotBody(entry: LedgerEntry): boolean {
+  return entry.kind === "search" || entry.kind === "index" || FAILURE_NOTICE.test(entry.text);
 }
 
 /**
@@ -146,6 +157,7 @@ export class EvidenceLedger {
     const needle = normalize(value);
     if (needle.length < 4) return null;
     for (let i = 0; i < this.entries.length; i += 1) {
+      if (isNotBody(this.entries[i])) continue;
       if (this.normalized[i].includes(needle)) return this.entries[i];
     }
     return null;
@@ -162,7 +174,7 @@ export class EvidenceLedger {
     const needle = normalize(value);
     if (needle.length < minLen) return null;
     for (let i = 0; i < this.entries.length; i += 1) {
-      if (this.entries[i].kind === "search") continue;
+      if (isNotBody(this.entries[i])) continue;
       if (this.normalized[i].includes(needle)) return this.entries[i];
     }
     return null;
@@ -182,7 +194,7 @@ export class EvidenceLedger {
   supportsNumberFromPage(values: readonly number[]): LedgerEntry | null {
     if (values.length === 0) return null;
     for (let i = 0; i < this.entries.length; i += 1) {
-      if (this.entries[i].kind === "search") continue;
+      if (isNotBody(this.entries[i])) continue;
       const found = numbersIn(this.entries[i].text);
       if (values.every((value) => found.has(value))) return this.entries[i];
     }
@@ -204,7 +216,7 @@ export class EvidenceLedger {
   supportsStandaloneNumber(values: readonly number[]): LedgerEntry | null {
     if (values.length === 0) return null;
     for (const entry of this.entries) {
-      if (entry.kind === "search") continue;
+      if (isNotBody(entry)) continue;
       const hit = values.every((value) => new RegExp(`(?<![\\dA-Za-z.])${value}(?![\\dA-Za-z.])`).test(entry.text));
       if (hit) return entry;
     }

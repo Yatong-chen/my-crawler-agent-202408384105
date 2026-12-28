@@ -255,6 +255,16 @@ function isSearchPage(url: string): boolean {
   }
 }
 
+/**
+ * 这个地址是不是“搜索式”地址（搜索引擎结果页、站内检索页）。
+ *
+ * 给 Agent 层用：这一类页抓回来只有别人的标题和摘要，既不能当正文证据，
+ * 也不值得花一次抓取预算——要正文就去打开结果条目本身。
+ */
+export function isSearchUrl(url: string): boolean {
+  return isSearchPage(url);
+}
+
 export interface FetchOutcome {
   readonly ok: boolean;
   readonly url: string;
@@ -1353,6 +1363,23 @@ export function extractStructure($: cheerio.CheerioAPI, finalUrl: string): PageS
       }
       return;
     }
+    /**
+     * 导航栏里的“内容栏目”（新闻/公告/通知/学术/动态…）：以前整段丢掉。
+     * 后果是首页抓下来模型看不见栏目入口，只能回去继续换检索词，或者自己拼一个
+     * /news/、/tzgg/ 之类的路径去撞 404。这里把同源、标签短、像内容栏目的导航链接
+     * 也收进栏目入口，模型就能顺着真实存在的链接进列表页。
+     * 判据只有“同源 + 标签像内容栏目 + 标签短”，登录/注册/关于我们这类不会进来。
+     */
+    if (inChrome && text.length >= 2 && text.length <= 12 && CONTENT_COLUMN_LABEL.test(text)) {
+      try {
+        if (new URL(absolute).host === new URL(finalUrl).host && sections.length < 40 && !seen.has(absolute)) {
+          seen.add(absolute);
+          sections.push({ title: text, url: absolute, date: null });
+        }
+      } catch {
+        // 解析不了就当时没有这条
+      }
+    }
     if (inChrome) return;
 
     if (text.length < 6 || text.length > 120) return;
@@ -2154,6 +2181,13 @@ export const webFetchTool: ToolDefinition = {
         indexOnly: page.indexPage === true,
         // 栏目标签数：Agent 据此判断“这是站点导航页，该走栏目而不是翻分页”
         sections: page.structure?.sections.length ?? 0,
+        /**
+         * 栏目入口的结构化清单：Agent 把它登记进候选池，模型就能顺着真实存在的
+         * 栏目链接进列表页。取前 12 条，且用与渲染同一套“内容栏目优先”排序——
+         * 直接按页面顺序截前 12 条会全是「学校简介/章程」这类静态页，
+         * 真正能往下走一层的「通知公告/新闻/学术交流」反而被截掉。
+         */
+        nav: rankSections(page.structure?.sections ?? []).slice(0, 12).map((item) => ({ t: item.title, u: item.url })),
         nextPage: page.structure?.nextPage ?? null,
         images: images.length,
         // 只给 Agent 用：图表题据此自动发起一次视觉读数，不必等模型自己想起来

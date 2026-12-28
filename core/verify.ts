@@ -449,7 +449,14 @@ export function extractEvidenceAnswer(question: string, evidence: readonly strin
 const PERCENT_PATTERN = /(\d[\d,]*(?:\.\d+)?)\s*[%％]/g;
 /** 口径绑定窗口：百分比前后各取多少字符算“同一句话”。 */
 const PERCENT_WINDOW = 160;
-/** 口径词离数字多远还认：超过这个距离就是别处的数，不是这个口径的数。 */
+/**
+ * 口径词离数字多远还认。
+ *
+ * 只让词组（`broad filter`）和中文口径词（`宽过滤`）参与绑定，单个英文词一律不用：
+ * 单词太宽，`we filtered the corpus ... 8% of documents` 里 8% 离 filter 只有二十来个字符，
+ * 会被认成“宽过滤的数”——实测就是这么把 8% 交上去的。整页只有 `filter` 而没有词组时，
+ * 按“宁可写无法确认”处理：口径绑不上就不给值，绝不拿一个看着像的数交上去。
+ */
 const PERCENT_BIND_DISTANCE = 120;
 
 type PercentHit = {
@@ -481,7 +488,7 @@ function percentHits(haystack: string): PercentHit[] {
  * 问句里的口径词：题目问的是哪一路数值（宽过滤 broad filter，而不是窄过滤 narrow filter）。
  *
  * 两个来源：括号夹注（`宽过滤（broad filter）` 取中文头 + 英文词组）和题面里的英文连续词组。
- * 这里只负责“候选”，能不能用于区分由调用方按窗口分布决定。
+ * 单个英文词不收：`filter`/`token` 这类词在页面里到处都有，拿它绑定等于没绑。
  */
 function askQualifiers(question: string): string[] {
   const out = new Set<string>();
@@ -489,7 +496,6 @@ function askQualifiers(question: string): string[] {
     out.add(match[1]);
     const words = match[2].match(/[A-Za-z][A-Za-z0-9'’-]*/g) ?? [];
     if (words.length >= 2) out.add(words.slice(0, 2).join(" "));
-    for (const word of words) if (word.length >= 4) out.add(word);
   }
   for (const run of question.matchAll(/[A-Za-z][A-Za-z0-9'’-]*(?:\s+[A-Za-z][A-Za-z0-9'’-]*)+/g)) {
     const words = run[0].split(/\s+/);
@@ -566,6 +572,16 @@ function qualifierGapAfter(hit: PercentHit, token: string): number {
 }
 
 /**
+ * 这个口径词允许的绑定距离。
+ *
+ * 只有词组（`broad filter`）和中文口径词（`宽过滤`）会走到这里，单个英文词在
+ * askQualifiers 阶段就滤掉了，所以所有口径词共用一个距离即可。
+ */
+function bindLimit(): number {
+  return PERCENT_BIND_DISTANCE;
+}
+
+/**
  * 材料里离口径词最近的那个百分比。
  *
  * 两层优先：先按口径词的具体程度（`broad filter` 优先于通用的 `filter`），再按距离。
@@ -578,9 +594,10 @@ function nearestQualifiedHit(hits: readonly PercentHit[], qualifiers: readonly s
     for (const token of qualifiers) {
       let best: PercentHit | null = null;
       let bestGap = Number.POSITIVE_INFINITY;
+      const limit = bindLimit();
       for (const hit of hits) {
         const gap = afterOnly ? qualifierGapAfter(hit, token) : qualifierGapBefore(hit, token);
-        if (gap <= PERCENT_BIND_DISTANCE && gap < bestGap) {
+        if (gap <= limit && gap < bestGap) {
           best = hit;
           bestGap = gap;
         }
@@ -652,6 +669,67 @@ export function checkNumberQualifier(
     .trim();
   return `你答的是 ${percent[1]}%，但材料里紧挨着「${qualifiers[0]}」的是 ${target.value}%（原文：…${snippet}…）。`
     + "同一页有多个口径不同的数值，请按题目问的那个口径重取，别拿别的口径的数当答案。";
+}
+
+/** 连续汉字片段（长度≥3）：专名基本都落在这类片段里。 */
+function cjkRuns(text: string): string[] {
+  return text.match(/[\u4e00-\u9fa5]{3,}/g) ?? [];
+}
+
+/** 一个片段里所有 3~8 字的子串：题面不写书名号时，专名是靠这种对齐才认得出来的。 */
+function cjkWindows(run: string, min = 3, max = 8): string[] {
+  const out: string[] = [];
+  for (let size = min; size <= Math.min(max, run.length); size += 1) {
+    for (let start = 0; start + size <= run.length; start += 1) {
+      out.push(run.slice(start, start + size));
+    }
+  }
+  return out;
+}
+
+/** 两段等长文字里位置对不上的字数。 */
+function mismatches(left: string, right: string): number {
+  let count = 0;
+  for (let i = 0; i < left.length; i += 1) if (left[i] !== right[i]) count += 1;
+  return count;
+}
+
+/**
+ * 专名近形漂移：检索式里出现了“和题面某个名字只差一个字、其余字同序”的片段。
+ *
+ * 实测（「机械入宋」制作成本）：模型把「机械入宋」写成了「持械入宋」，
+ * 检索、抓取、记账一路照做，整轮都在查另一个东西，最后只能交“无法确认”。
+ * 这种错法靠“专名必须在检索式里原样出现”判不出来（改名后照样有汉字），
+ * 但“只差一个字、其余对齐”这个形状非常特异：同义词不会只差一个字还保持同序。
+ *
+ * 两道精度闸门（都是实测踩出来的）：
+ *   ① 只认检索式里**整段**的中文词（空格/标点隔开的那一段），不认它的子串：
+ *      「赵丽颖 红果纠 红果短 纠纷」里的「红果短」是随手拼的碎片，
+ *      和题面的「红果纠」只差一个字，按子串比会把这四条全都判成写串，白耗检索额度。
+ *   ② 长度至少 4 字：3 字窗口的重合度太高，误报远多于真报。
+ *
+ * 只报“疑似”，不改写检索式：题面本身写错的情况确实存在（老师给的标题可能是笔误），
+ * 那时模型可以把两种写法一起放进检索式，仍然算它查过。
+ */
+export function nearNameDrift(question: string, query: string): { wrote: string; meant: string } | null {
+  const questionWindows = cjkRuns(question).flatMap((run) => cjkWindows(run, 4, 8));
+  if (questionWindows.length === 0) return null;
+  // 检索式这一侧只看整段词：碎片不是“写法”，是拼检索式时留下的切片
+  const queryRuns = cjkRuns(query).filter((run) => run.length >= 4 && run.length <= 8);
+  if (queryRuns.length === 0) return null;
+  let best: { wrote: string; meant: string } | null = null;
+  for (const wrote of queryRuns) {
+    // 照题面原样写的片段不算漂移
+    if (questionWindows.includes(wrote)) continue;
+    for (const meant of questionWindows) {
+      if (meant.length !== wrote.length) continue;
+      if (mismatches(wrote, meant) !== 1) continue;
+      // 已经带上题面写法的检索式（两种写法并列）也不拦：那是模型在核对笔误
+      if (query.includes(meant)) continue;
+      if (best === null || meant.length > best.meant.length) best = { wrote, meant };
+    }
+  }
+  return best;
 }
 
 /**
