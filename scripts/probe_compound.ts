@@ -13,14 +13,14 @@ const contract = readContract("这个指标是多少？");
 let pass = 0;
 let fail = 0;
 /** 真实页面不会只有一句话；补齐到 120 字以上，才符合“一条一级正文”的形态。 */
-const PAD = "。该页其余内容为背景介绍、相关条目与页脚导航，与本题所问无关。";
+const PAD = "。该页其余内容为背景介绍、相关条目与页脚导航，与本题所问无关；页面上还有栏目索引、推荐阅读、版权声明等常规区块，字数足够构成一条正常的正文。";
 
 function check(label: string, answer: string, pages: string[], expect: { issue: boolean; kept: string[] }, kind: "page" | "search" | "notice" = "page"): void {
   const ledger = new EvidenceLedger();
   pages.forEach((text, index) => ledger.add({
     url: `https://example.com/p${index}`,
     title: "样例",
-    text: kind === "page" ? text + PAD : text,
+    text: kind === "page" ? text + PAD + PAD : text,
     kind,
   }));
   const verdict = accept(answer, contract, ledger);
@@ -43,7 +43,7 @@ check("1 俗名有出处、括号里的学名没有 → 只交俗名", "hedgehog
 check("2 两段全编 → 一段都不交（按无法确认落盘）", "Pipistrellus pipistrellus；Erinaceus europaeus", [manchester], { issue: true, kept: [] });
 check("3 第一段有出处、第二段编 → 只剔第二段", "hedgehog；Pipistrellus pipistrellus", [manchester], { issue: true, kept: ["hedgehog"] });
 check("4 全段有出处 → 不误报、不改写", "hedgehog；pollinators", [manchester], { issue: false, kept: ["hedgehog", "pollinators"] });
-check("5 摘要不算出处", "hedgehog", ["检索摘要：曼大计划里唯一哺乳动物是 hedgehog"], { issue: true, kept: [] }, "search");
+check("5 只剩摘要：报无出处但不删（无正文可比对）", "hedgehog", ["检索摘要：曼大计划里唯一哺乳动物是 hedgehog"], { issue: true, kept: ["hedgehog"] }, "search");
 check("6 数值段走数值等价，不按子串", "573.3", ["上市开支为 573.30 百万美元。"], { issue: false, kept: ["573.3"] });
 check("7 百分数↔小数同值", "3%", ["宽过滤移除了 0.03 的 token。"], { issue: false, kept: ["3%"] });
 check("8 数字撞号仍要拦：0.26 不给 26 当出处", "26", ["本期增速 0.26 个百分点，环比回升。"], { issue: true, kept: [] });
@@ -58,8 +58,8 @@ check("11 放弃措辞直接跳过（不报错、不改写成空）", "无法确
  * 模型答了“右耳”却因“无出处”被判弃权。没拿到正文 ≠ 正文里没有。
  */
 const shell = "抓取失败：站点拒绝非浏览器请求（可能需要登录 Cookie 或 JS 渲染）";
-check("12 只有失败壳 → 报无出处并剔除（一级出处一条都没有）", "右耳", [shell], { issue: true, kept: [] }, "notice");
-check("13 失败壳不会被当成读过一页（pageCount=0）", "右耳", [shell], { issue: true, kept: [] }, "notice");
+check("12 只有失败壳 → 报无出处但不删（无正文可比对）", "右耳", [shell], { issue: true, kept: ["右耳"] }, "notice");
+check("13 失败壳不会被当成读过一页（pageCount=0）", "右耳", [shell], { issue: true, kept: ["右耳"] }, "notice");
 check("14 一条材料都没有 → 无从核，原样放过", "右耳", [], { issue: false, kept: ["右耳"] });
 
 console.log(`\n通过 ${pass} / ${pass + fail}`);

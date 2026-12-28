@@ -1291,7 +1291,7 @@ export class MinimalAgent {
     const after = grounding.kept.join("；");
     if (grounding.dropped.length === 0 && after === before) return answer;
     if (grounding.kept.length === 0) {
-      notes.push(`答案的每一段在材料里都找不到出处，已按“无法确认”落盘：${grounding.dropped.slice(0, 2).join("；")}`);
+      notes.push(`答案的每一段在材料里都找不到出处，已清空，交给兜底：${grounding.dropped.slice(0, 2).join("；")}`);
       this.evidenceFailed = true;
       return "无法确认";
     }
@@ -1514,6 +1514,21 @@ export class MinimalAgent {
       if (fromSnippet.length > 0) {
         notes.push("正文没抓到，已改用检索摘要里与题干对得上的完整日期");
         return fromSnippet;
+      }
+      /**
+       * 比“日期”宽一档：整轮一条正文都没抓到（抓取全 429/被拦）时，
+       * 检索摘要里往往还是写着答案——计数、百分比、日期、榜首名这类**值型**内容。
+       * 只认值型、且摘要必须提到题干主体（extractEvidenceAnswer 自带这层门），
+       * 不做开放式抽取：这样交出去的仍是检索到的字面值，不是凭印象写的东西。
+       */
+      if (this.ledger.pageCount === 0) {
+        // SnippetFact 是“日期字面值 + 原句片段”，这里要的是摘要原文，所以拼成整句喂进去
+        const snippetText = this.snippetEvidence.map((fact) => `${fact.title}：${fact.context || fact.snippet}`);
+        const fromSnippetValue = extractEvidenceAnswer(input.question, snippetText);
+        if (fromSnippetValue.length > 0 && !isNonAnswer(fromSnippetValue)) {
+          notes.push("整轮没有抓到正文，已改用检索摘要里与题干主体同条的字面值作为候选");
+          return fromSnippetValue;
+        }
       }
       // 多对象日期题：正文里“对象 + 时间”绑得上的，按对象顺序拼出来
       const boundDates = extractBoundDates({

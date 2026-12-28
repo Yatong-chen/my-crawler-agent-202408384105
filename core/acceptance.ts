@@ -170,9 +170,9 @@ export interface SegmentGrounding {
  */
 export function dropUngroundedSegments(answer: string, contract: TaskContract, ledger: EvidenceLedger): SegmentGrounding {
   const segments = answerSegments(answer);
-  // 只有“一条材料都没抓到”才跳过：那种情况无从核，剔了等于凭空删答案。
-  // 抓到摘要但没抓到正文时照剔——摘要不算出处是既定口径，删掉的是一段没有一级出处的字。
-  if (contract.shape === "list" || ledger.size === 0 || segments.length === 0 || isGiveUp(answer)) {
+  // 没有一级正文可比对时不做剔除：只有摘要/失败壳的情况下，剔了等于把答案删空，
+  // 而“摘要不算出处”这条仍由 accept 报出来（报而不删），严重程度不一样。
+  if (contract.shape === "list" || ledger.pageCount === 0 || segments.length === 0 || isGiveUp(answer)) {
     return { kept: segments, dropped: [] };
   }
   const kept: string[] = [];
