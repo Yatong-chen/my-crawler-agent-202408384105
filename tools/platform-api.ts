@@ -111,10 +111,65 @@ export async function fetchPlatformApi(
   if (body.trim().length < 20) return null;
 
   try {
-    return render(hit, body);
+    const rendered = render(hit, body);
+    if (rendered === null) return null;
+    // 帖子页顺手带出“同一作者的榜单/活动帖索引”：月度榜单题里，正文只会写“见下图”，
+    // 而真正那一期往往在另一个月的帖子里（9 月榜发在 10 月上旬）。实测模型自己翻页
+    // 反复失败（把图床 ID 当 uid、翻两页就跳到 13 页），这一步交给系统做更省时。
+    if (hit.kind === "weibo-status") {
+      const ranking = await authorRankingIndex(headers, timeoutMs, rendered.text);
+      if (ranking.length > 0) {
+        return { ...rendered, text: ["该作者历史上的“榜/名单/排名/活动”帖（同域接口读取，重点核对期次）：", ...ranking, "", rendered.text].join("\n") };
+      }
+    }
+    return rendered;
   } catch {
     return null;
   }
+}
+
+/** 从前 10 页里挑出该作者的榜单/活动帖（最多 4 条），用于帖子页的附带索引。 */
+async function authorRankingIndex(
+  headers: Record<string, string>,
+  timeoutMs: number,
+  postText: string,
+): Promise<string[]> {
+  const authorMatch = /作者 uid：(\d{6,20})/.exec(postText);
+  const authorId = authorMatch?.[1] ?? "";
+  if (authorId.length === 0) return [];
+  // 真榜单（“榜单/名单/排名/排行”）和普通活动帖（抽奖、征集）分开收：
+  // 只按时间倒序抓，前面全被抽奖帖占满，真正的月度榜单在第九页根本进不来。
+  const RANK = /榜单|名单|排名|排行/;
+  const KEY = /榜|名单|排名|排行|获奖|中奖|互动|征集|公告|招募|抽奖/;
+  const rankHits: string[] = [];
+  const otherHits: string[] = [];
+  for (let page = 1; page <= 15 && rankHits.length < 3; page += 1) {
+    let list: Array<Record<string, unknown>> = [];
+    try {
+      const response = await fetch(`https://weibo.com/ajax/statuses/mymblog?uid=${authorId}&page=${page}`, {
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+        redirect: "follow",
+      });
+      if (!response.ok) break;
+      const data = JSON.parse(await response.text()) as { data?: { list?: Array<Record<string, unknown>> } };
+      list = data.data?.list ?? [];
+    } catch {
+      break;
+    }
+    if (list.length === 0) break;
+    for (const item of list) {
+      const text = String(item.text_raw ?? item.text ?? "");
+      if (!KEY.test(text)) continue;
+      const line = `★ ${shortDate(item)} ${String(item.mblogid ?? "")} 图${picUrls(item).length} ${cutChars(text.replace(/\s+/g, " "), 26)}`;
+      if (RANK.test(text)) {
+        if (rankHits.length < 3) rankHits.push(line);
+      } else if (otherHits.length < 1) {
+        otherHits.push(line);
+      }
+    }
+  }
+  return [...rankHits, ...otherHits];
 }
 
 /**
@@ -208,6 +263,7 @@ function renderMonthDigest(
   scannedPages: number,
 ): Rendered {
   const KEY = /榜|名单|排名|排行|获奖|中奖|互动|征集|公告|招募|抽奖/;
+  const RANK = /榜单|名单|排名|排行/;
   const tokens = focus.split(/\s+/).map((token) => token.trim()).filter((token) => token.length >= 2);
   const scoreOf = (item: Record<string, unknown>): number => {
     const body = String(item.text_raw ?? item.text ?? "");
@@ -215,34 +271,63 @@ function renderMonthDigest(
     for (const token of tokens) if (body.includes(token)) score += token.length >= 4 ? 2 : 1;
     return score;
   };
-  const render = (item: Record<string, unknown>, prefix: string): string =>
-    `${prefix} ${shortDate(item)} ${String(item.mblogid ?? "")} 图${picUrls(item).length} ${cutChars(String(item.text_raw ?? item.text ?? "").replace(/\s+/g, " "), 28)}`;
+  const rank = (items: ReadonlyArray<Record<string, unknown>>): Array<Record<string, unknown>> =>
+    [...items].sort((left, right) => scoreOf(right) - scoreOf(left));
+  const line = (item: Record<string, unknown>, prefix: string, width = 24): string =>
+    `${prefix} ${shortDate(item)} ${String(item.mblogid ?? "")} 图${picUrls(item).length} ${cutChars(String(item.text_raw ?? item.text ?? "").replace(/\s+/g, " "), width)}`;
+
+  // 次月的榜单帖优先当“本期最可能”（月度榜常次月发布），其次才看该月自己的榜单帖
+  const nextRanks = rank(nextMonthRows.filter((item) => RANK.test(String(item.text_raw ?? item.text ?? ""))));
+  const sameRanks = rank(sameMonth.filter((item) => RANK.test(String(item.text_raw ?? item.text ?? ""))));
+  const best = nextRanks[0] ?? sameRanks[0] ?? null;
+
   const lines = [
     `微博时间线 ${year}-${String(monthIndex).padStart(2, "0")}（接口读取，翻 ${scannedPages} 页）：该月 ${sameMonth.length} 条`,
   ];
 
-  const sameKey = sameMonth.filter((item) => KEY.test(String(item.text_raw ?? item.text ?? "")));
-  const samePick = [...sameKey].sort((left, right) => scoreOf(right) - scoreOf(left)).slice(0, 4);
-  if (samePick.length > 0) {
-    lines.push("该月命中的“榜/名单/活动”帖：");
-    for (const item of samePick) lines.push(render(item, "★"));
-  }
-  const sameRecent = sameMonth.filter((item) => !samePick.includes(item)).slice(0, 1);
-  if (sameRecent.length > 0) {
-    lines.push("该月最近一条：");
-    for (const item of sameRecent) lines.push(render(item, "·"));
+  /**
+   * 直接把“最可能那一条”的正文与配图原图地址摆在最前面。
+   *
+   * 起因（实测八次端到端）：清单里明明列着目标帖，模型却继续翻页/换检索词，从不打开它，
+   * 最后交白卷。列清单只解决“看到”，不解决“走过去”；把正文和图片直链一并给出，
+   * 模型下一步只能是读图，不再需要自己决定打开哪条。
+   * 顺序也重要：工具结果超 700 字符会被压缩，只留前面那段——所以这块必须放最前面。
+   */
+  if (best !== null) {
+    const pics = picUrls(best);
+    const which = nextRanks[0] === best ? `${nextYear}-${String(nextMonthIndex).padStart(2, "0")}（次月发布）` : `${year}-${String(monthIndex).padStart(2, "0")}`;
+    lines.push(
+      `【最可能是题目问的那一期】${shortDate(best)} ${String(best.mblogid ?? "")}（${which}）`,
+      `正文：${cutChars(String(best.text_raw ?? best.text ?? "").replace(/\s+/g, " "), 100)}`,
+    );
+    if (pics.length > 0) {
+      lines.push(`配图 ${pics.length} 张，原图直链（可直接 read_chart 读）：`);
+      for (const pic of pics.slice(0, 2)) lines.push(`- ${pic}`);
+    } else {
+      lines.push("这条没有配图，名单若在正文里就直接抄。");
+    }
   }
 
-  const nextKey = nextMonthRows.filter((item) => KEY.test(String(item.text_raw ?? item.text ?? "")));
-  const nextPick = [...nextKey].sort((left, right) => scoreOf(right) - scoreOf(left)).slice(0, 3);
-  if (nextPick.length > 0) {
-    lines.push(`次月 ${nextYear}-${String(nextMonthIndex).padStart(2, "0")} 命中的“榜/名单/活动”帖（月度榜单常次月发布，重点看这里）：`);
-    for (const item of nextPick) lines.push(render(item, "★"));
+  const sameRest = sameRanks.filter((item) => item !== best).slice(0, 3);
+  if (sameRest.length > 0) {
+    lines.push(`该月其余榜单/名单帖：`);
+    for (const item of sameRest) lines.push(line(item, "★", 22));
   }
-  if (sameMonth.length === 0 && nextPick.length === 0) {
-    lines.push("该月与该次月都没有可列出的帖子：核对年月是否写对，或改走检索找转载页。");
+  const nextRest = nextRanks.filter((item) => item !== best).slice(0, 2);
+  if (nextRest.length > 0) {
+    lines.push(`次月其余榜单帖：`);
+    for (const item of nextRest) lines.push(line(item, "★", 22));
   }
-  lines.push("", "看某一条的全文与全部配图：抓 https://weibo.com/<uid>/<mblogid>（uid 取时间线地址里的数字）。");
+  if (best === null) {
+    const fallback = [...sameRanks, ...rank(nextMonthRows.filter((item) => KEY.test(String(item.text_raw ?? item.text ?? ""))))];
+    if (fallback.length > 0) {
+      lines.push("没有明确的榜单帖，以下活动帖可参考：");
+      for (const item of fallback.slice(0, 3)) lines.push(line(item, "·", 22));
+    } else {
+      lines.push("该月与该次月都没有可列出的帖子：核对年月是否写对，或改走检索找转载页。");
+    }
+  }
+  lines.push("", "看某一条的全文：抓 https://weibo.com/<uid>/<mblogid>（uid 取时间线地址里的数字）。");
   return { text: lines.join("\n"), title: `微博时间线 ${year}-${monthIndex}`, images: [] };
 }
 
