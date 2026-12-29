@@ -50,6 +50,20 @@ import { capabilitiesFor, phaseAt, planFor, type Phase } from "./plan.ts";
  */
 const CALL_CEILING_MS = Math.max(5_000, Number(process.env.AGENT_CALL_CEILING_MS ?? 55_000));
 
+/**
+ * 已经发出去的请求，超出「阶段截止」后还允许等多久。
+ *
+ * 阶段截止（落笔线 answerBy）管的是「还敢不敢再发一次调用」，不是「发了要不要掐死」。
+ * 掐死一个已经在飞的请求，这次调用的用量就永远结算不掉，整题被平台按
+ * 「Token 用量异常或尚未结算」拒收（final2024-AA3326 实测：同一题续跑 3 次全拒，
+ * 每次都在落笔线附近把第 6 轮调用 abort 掉）。所以超出阶段截止后给一段宽限，
+ * 只要还没到本题的绝对截止（再留 2s 上传），就让它把话说完。
+ */
+const CALL_OVERFLOW_MS = Math.max(0, Number(process.env.AGENT_CALL_OVERFLOW_MS ?? 15_000));
+
+/** 落笔预留的下界：至少够一次完整模型调用（平台网关实测 20~55s），否则收口那枪必被掐断。 */
+const MIN_FINALIZE_WINDOW_MS = Math.max(5_000, Number(process.env.AGENT_FINALIZE_WINDOW_MS ?? 35_000));
+
 
 /** 题型判定的唯一入口在 core/contract.ts；这里只做兼容导出，别再往这个文件里加题型分支。 */
 export { expectsLongAnswer } from "./contract.ts";
@@ -499,6 +513,8 @@ export class MinimalAgent {
    * 整题就记成空卷（实测知乎那题：最后一次抓取一直挂到预算结束，平台按超时把这一轮丢掉）。
    */
   private answerBy = 0;
+  /** 整题的绝对截止时刻（平台限时减上传余量）。只用来给「已经发出去的调用」兜住结算，不再往后延任何新动作。 */
+  private questionDeadline = 0;
   /**
    * 本轮出现过的最像答案的一条草稿。
    * 自检/收口把模型逼成“无法确认”时用它兜底：白卷和答错都是零分，
@@ -699,11 +715,18 @@ export class MinimalAgent {
     const cleanQuestion = stripImageMarkup(query);
     this.contract = readContract(cleanQuestion, { hasImage: cleanQuestion !== query });
     /**
-     * 收口预留由“预计要写多少 token”换算，不再拍固定秒数：
-     * 一张 6 列 × 40 行的表约 2.2k token → 留 55s；单值题 60 token → 留 10s。
-     * 同时不超过总预算的 40%，免得 100s 的预算被预留吃掉一半。
+     * 收口预留由“预计要写多少 token”换算：一张 6 列 × 40 行的表约 2.2k token → 留 55s；
+     * 单值题 60 token → 10s。同时不超过总预算的 40%，免得 100s 的预算被预留吃掉一半。
+     *
+     * 但“按 token 算”有个致命的下界遗漏：平台网关实测一次调用 20~55s，而单值题只留 10s，
+     * 收口这一枪几乎必然在途中被掐断；掐断的请求平台结算不掉，整题按
+     * 「Token 用量异常或尚未结算」拒收（final2024-AA3326 实测：留 17s，收口在第 148s 被 abort）。
+     * 所以预留时间不能低于“一次完整模型调用”的实测上限，宁可少 20s 取证，也不能交不上卷。
      */
-    const finalReserve = Math.min(answerReserveMs(this.contract), Math.round(budgetMs * 0.4));
+    const finalReserve = Math.min(
+      Math.max(answerReserveMs(this.contract), MIN_FINALIZE_WINDOW_MS),
+      Math.round(budgetMs * 0.4),
+    );
     const caps = budgetFor(this.contract);
     this.maxToolCalls = caps.maxToolCalls;
     this.maxSearches = caps.maxSearches;
@@ -713,6 +736,7 @@ export class MinimalAgent {
     const deadline = Date.now() + budgetMs;
     // 落笔线：工具和读图都只能用到这条线之前，剩下的时间是留给“最后一次作答”的
     this.answerBy = deadline - finalReserve;
+    this.questionDeadline = deadline;
     const startedAt = Date.now();
 
     /**
@@ -2856,11 +2880,22 @@ export class MinimalAgent {
      * 改成显式 abort 并把 abort 之后的失败等回来：连接关干净了再往下走。
      */
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1_000, budget - 300));
+    /**
+     * 掐断的时刻 = min(本题绝对截止 - 2s, 阶段截止 + 宽限)。
+     * 阶段截止（answerBy）仍然管“还发不发新调用”，但已经飞出去的这一次要给它把话说完的机会：
+     * 超时链接被我们自己断掉，平台就永远拿不到这次调用的用量，交卷时整题判「Token 用量异常或尚未结算」。
+     */
+    const hardStop = Math.min(
+      this.questionDeadline > 0 ? this.questionDeadline - 2_000 : Number.POSITIVE_INFINITY,
+      hardDeadline + CALL_OVERFLOW_MS,
+    );
+    const windowMs = Math.max(1_000, Math.floor(hardStop - Date.now()));
+    const requested = Math.max(1_000, options.timeoutMs ?? budget);
+    const timer = setTimeout(() => controller.abort(), windowMs);
     try {
       return await this.llm.chat(conversation, {
         ...options,
-        timeoutMs: Math.min(options.timeoutMs ?? budget, budget),
+        timeoutMs: Math.max(requested, Math.min(windowMs, requested + CALL_OVERFLOW_MS)),
         signal: controller.signal,
       });
     } catch (error) {
